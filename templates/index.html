@@ -1,0 +1,156 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>🧬 DNA Chat — Personal Genome Analysis</title>
+  <link rel="stylesheet" href="/static/style.css" />
+</head>
+<body>
+
+<div id="app">
+  <!-- Header -->
+  <header>
+    <div class="header-inner">
+      <span class="logo">🧬</span>
+      <div>
+        <h1>DNA Chat</h1>
+        <p class="subtitle">Personal genome analysis</p>
+      </div>
+      <div id="db-status" class="db-status loading">Checking…</div>
+    </div>
+  </header>
+
+  <!-- ═══ Setup Screen (shown when no DB) ═══ -->
+  <div id="setup-screen" style="display:none">
+    <div class="setup-container">
+      <!-- Step 1: Upload -->
+      <div id="upload-step" class="setup-step active">
+        <div class="step-header">
+          <span class="step-number">1</span>
+          <h2>Upload your genome file</h2>
+        </div>
+        <p class="step-desc">
+          Drop your 23andMe / AncestryDNA raw data file (CSV or TXT).
+          This stays local on your machine — nothing is sent to cloud.
+        </p>
+
+        <div id="drop-zone" class="drop-zone">
+          <div class="drop-zone-content">
+            <div class="drop-icon">📁</div>
+            <p class="drop-text">Drag & drop your genome file here</p>
+            <p class="drop-hint">or</p>
+            <label class="file-btn">
+              Browse files
+              <input type="file" id="file-input" accept=".csv,.txt,.tsv" hidden />
+            </label>
+            <p class="drop-formats">.csv, .txt, .tsv — usually 10–30 MB</p>
+          </div>
+        </div>
+
+        <div id="upload-progress" class="upload-progress" style="display:none">
+          <div class="upload-file-info">
+            <span id="upload-filename">genome.csv</span>
+            <span id="upload-size">0 MB</span>
+          </div>
+          <div class="progress-bar">
+            <div id="upload-bar" class="progress-fill"></div>
+          </div>
+          <p id="upload-status" class="upload-status">Uploading…</p>
+        </div>
+      </div>
+
+      <!-- Step 2: Build -->
+      <div id="build-step" class="setup-step">
+        <div class="step-header">
+          <span class="step-number">2</span>
+          <h2>Building your database</h2>
+        </div>
+        <p class="step-desc">
+          Intersecting your genome with ClinVar, SNPedia, and ClinPGx databases.
+          This takes 2–15 minutes depending on your machine.
+        </p>
+
+        <div id="build-steps" class="build-steps">
+          <div class="build-step-item" data-step="1">
+            <span class="build-step-icon">⏳</span>
+            <span class="build-step-text">Loading genome CSV</span>
+          </div>
+          <div class="build-step-item" data-step="2">
+            <span class="build-step-icon">⏳</span>
+            <span class="build-step-text">Streaming ClinVar VCF</span>
+          </div>
+          <div class="build-step-item" data-step="3">
+            <span class="build-step-icon">⏳</span>
+            <span class="build-step-text">Processing SNPedia</span>
+          </div>
+          <div class="build-step-item" data-step="4">
+            <span class="build-step-icon">⏳</span>
+            <span class="build-step-text">Processing ClinPGx</span>
+          </div>
+          <div class="build-step-item" data-step="5">
+            <span class="build-step-icon">⏳</span>
+            <span class="build-step-text">Building variant table</span>
+          </div>
+          <div class="build-step-item" data-step="6">
+            <span class="build-step-icon">⏳</span>
+            <span class="build-step-text">Fetching PubMed abstracts</span>
+          </div>
+        </div>
+
+        <div id="build-log" class="build-log"></div>
+
+        <div id="build-error" class="build-error" style="display:none">
+          <p id="build-error-msg">Build failed</p>
+          <button class="retry-btn" onclick="location.reload()">↻ Retry</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- ═══ Chat Screen (shown when DB ready) ═══ -->
+  <main id="chat-window" style="display:none">
+    <div id="messages">
+      <div class="message assistant-message welcome">
+        <div class="message-content">
+          <strong>👋 Welcome!</strong> Ask me anything about your genome.<br><br>
+          <strong>Try these:</strong>
+          <ul class="suggestion-list">
+            <li><button class="suggestion" onclick="sendSuggestion(this)">What drug interactions do I have?</button></li>
+            <li><button class="suggestion" onclick="sendSuggestion(this)">Do I have any BRCA1 or BRCA2 variants?</button></li>
+            <li><button class="suggestion" onclick="sendSuggestion(this)">Is it safe for me to take warfarin?</button></li>
+            <li><button class="suggestion" onclick="sendSuggestion(this)">What's my highest risk SNP?</button></li>
+            <li><button class="suggestion" onclick="sendSuggestion(this)">Tell me about rs9923231</button></li>
+          </ul>
+        </div>
+      </div>
+    </div>
+  </main>
+
+  <!-- Input area (hidden until DB ready) -->
+  <footer id="input-area" style="display:none">
+    <div class="input-inner">
+      <textarea
+        id="question-input"
+        placeholder="Ask about your DNA…"
+        rows="1"
+        onkeydown="handleKey(event)"
+        oninput="autoResize(this)"
+      ></textarea>
+      <button id="send-btn" onclick="sendQuestion()" title="Send (Enter)">
+        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+          <line x1="22" y1="2" x2="11" y2="13"></line>
+          <polygon points="22 2 15 22 11 13 2 9 22 2"></polygon>
+        </svg>
+      </button>
+    </div>
+    <p class="disclaimer">For educational purposes only — not medical advice.</p>
+  </footer>
+</div>
+
+<!-- Tooltip container -->
+<div id="tooltip" class="tooltip" style="display:none"></div>
+
+<script src="/static/chat.js"></script>
+</body>
+</html>
