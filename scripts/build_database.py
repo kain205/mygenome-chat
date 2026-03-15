@@ -3,6 +3,7 @@ build_database.py — One-time script to build db/dna_analysis.db
 """
 
 import argparse
+import json
 import os
 import re
 import sqlite3
@@ -16,129 +17,186 @@ SCRIPT_DIR = Path(__file__).parent.resolve()
 ROOT       = SCRIPT_DIR.parent
 DB_PATH    = ROOT / "db" / "dna_analysis.db"
 GENOME_CSV = ROOT / "data" / "raw" / "genome_zeeshan_usmani.csv" / "genome_zeeshan_usmani.csv"
-CLINVAR_SUMMARY = ROOT / "data" / "raw" / "variant_summary.txt.gz"
-SNPEDIA_DB  = ROOT / "data" / "raw" / "SNPedia2025.db"
-CLINPGX_DIR = ROOT / "data" / "raw" / "summaryAnnotations"
-CLINPGX_ANN = CLINPGX_DIR / "summary_annotations.tsv"
-CLINPGX_ALLELES = CLINPGX_DIR / "summary_ann_alleles.tsv"
-CLINPGX_EVIDENCE = CLINPGX_DIR / "summary_ann_evidence.tsv"
+CLINVAR_SUMMARY      = ROOT / "data" / "raw" / "variant_summary.txt.gz"
+CLINVAR_RAW_DB       = ROOT / "db" / "clinvar_raw.db"
+CLINVAR_PREPROCESSED = ROOT / "db" / "preprocessed_clinvar.db"
+SNPEDIA_DB           = ROOT / "data" / "raw" / "snpedia" / "SNPedia2025.db"
+SNPEDIA_PREPROCESSED = ROOT / "db" / "preprocessed_snpedia.db"
+CLINPGX_DIR      = ROOT / "data" / "raw" / "clinpgx" / "summaryAnnotations"
+CLINPGX_ANN      = CLINPGX_DIR / "summary_annotations.tsv"
+CLINPGX_ALLELES  = CLINPGX_DIR / "summary_ann_alleles.tsv"
 
 
-# ─── Helpers ──────────────────────────────────────────────────────────────────
+# ─── SNPedia template parser (ported from eda_snpedia.py) ─────────────────────
 
-def extract_magnitude(content: str) -> float | None:
+def parse_templates(content: str) -> dict:
+    """
+    Parse ALL {{ }} template blocks from SNPedia wiki markup.
+    Returns dict: template_name -> value
+      - Multi-line key=value block  ->  dict {field: value}
+      - Single-line pipe value      ->  list ['value1', 'value2', ...]
+      - Repeated template name      ->  list of dicts [{...}, {...}]
+    """
     if not content:
-        return None
-    m = re.search(r'\|magnitude\s*=\s*(\d+(?:\.\d+)?)', content, re.IGNORECASE)
-    if m:
-        try:
-            return float(m.group(1))
-        except ValueError:
-            return None
-    return None
+        return {}
+
+    results = {}
+    pos = 0
+    length = len(content)
+
+    while pos < length:
+        start = content.find('{{', pos)
+        if start == -1:
+            break
+
+        depth = 1
+        i = start + 2
+        while i < length - 1 and depth > 0:
+            if content[i:i+2] == '{{':
+                depth += 1
+                i += 2
+            elif content[i:i+2] == '}}':
+                depth -= 1
+                i += 2
+            else:
+                i += 1
+
+        if depth != 0:
+            pos = start + 2
+            continue
+
+        block = content[start:i]
+        inner = block[2:-2].strip('\n')
+
+        first_nl   = inner.find('\n')
+        first_pipe = inner.find('|')
+
+        if first_nl != -1 and (first_pipe == -1 or first_nl < first_pipe):
+            name = inner[:first_nl].strip()
+            if not name:
+                pos = i
+                continue
+            rest = inner[first_nl + 1:]
+            fields = {}
+            for line in rest.splitlines():
+                m = re.match(r'\s*\|([^=|]+?)\s*=\s*(.*)', line)
+                if m:
+                    key = m.group(1).strip()
+                    val = m.group(2).strip()
+                    if key:
+                        fields[key] = val
+
+            if name in results:
+                existing = results[name]
+                if isinstance(existing, list) and existing and isinstance(existing[0], dict):
+                    existing.append(fields)
+                elif isinstance(existing, dict):
+                    results[name] = [existing, fields]
+            else:
+                results[name] = fields
+
+        elif first_pipe != -1:
+            name  = inner[:first_pipe].strip()
+            value = inner[first_pipe + 1:].strip()
+            if not name:
+                pos = i
+                continue
+            if name not in results:
+                results[name] = []
+            if isinstance(results[name], list):
+                results[name].append(value)
+
+        else:
+            name = inner.strip()
+            if name and name not in results:
+                results[name] = {}
+
+        pos = i
+
+    return results
 
 
-def extract_repute(content: str) -> str | None:
+def extract_plain_text(content: str) -> str:
+    """Strip wiki markup, preserving inline PMID citations as [PMID:id]."""
     if not content:
-        return None
-    m = re.search(r'\|repute\s*=\s*([^\|\n\}]+)', content, re.IGNORECASE)
-    if m:
-        val = m.group(1).strip()
-        return val if val else None
-    return None
+        return ''
+    text = re.sub(r'\{\{PMID\s*\|\s*(\d+)[^}]*\}\}', r'[PMID:\1]', content)
+    text = re.sub(r'\{\{.*?\}\}', ' ', text, flags=re.DOTALL)
+    text = re.sub(r'\[\[(?:[^\]|]*\|)?([^\]]+)\]\]', r'\1', text)
+    text = re.sub(r'\s+', ' ', text).strip()
+    return text
 
 
-def extract_summary(content: str) -> str | None:
-    if not content:
-        return None
-    m = re.search(r'\|summary\s*=\s*([^\|\n\}]+)', content, re.IGNORECASE)
-    if m:
-        val = m.group(1).strip()
-        return val if val else None
-    return None
-
-
-def extract_gene(content: str) -> str | None:
-    if not content:
-        return None
-    m = re.search(r'\|Gene\s*=\s*([^\|\n\}]+)', content, re.IGNORECASE)
-    if m:
-        return m.group(1).strip()
-    return None
-
-
-def extract_pmids(content: str) -> str:
-    if not content:
-        return ""
-    # Match both {{PMID|12345}} and {{PMID Auto|PMID=12345|...}}
-    pmids = re.findall(r'\{\{PMID[^|]*\|(?:PMID=)?(\d+)', content, re.IGNORECASE)
-    return ",".join(sorted(set(pmids)))
-
-
-def genotype_to_snpedia(genotype: str) -> list[str]:
-    """Convert genome genotype 'AG' → SNPedia pairs ['(A;G)', '(G;A)']."""
-    if not genotype or len(genotype) != 2:
+def to_list_of_dicts(val) -> list[dict]:
+    """Normalize single dict or list of dicts (for repeated templates)."""
+    if val is None:
         return []
-    a, b = genotype[0].upper(), genotype[1].upper()
-    if a == b:
-        return [f'({a};{b})']
-    return [f'({a};{b})', f'({b};{a})']
+    if isinstance(val, dict):
+        return [val]
+    if isinstance(val, list):
+        return [x for x in val if isinstance(x, dict)]
+    return []
 
 
-def find_genotype_summary(content: str, genotype: str) -> str | None:
-    """Find per-genotype summary from {{Genotype|rs...|geno||summary=text}} blocks."""
-    if not content or not genotype:
+def extract_snpedia_url(attribution: str) -> str | None:
+    """Extract 'Original: https://...' from attribution string."""
+    if not attribution:
         return None
-    for var in genotype_to_snpedia(genotype):
-        escaped = re.escape(var)
-        m = re.search(
-            r'\{\{Genotype[^}]*' + escaped + r'[^}]*\|summary\s*=\s*([^\|\n\}]+)',
-            content, re.IGNORECASE
-        )
-        if m:
-            return m.group(1).strip()
-    return None
+    m = re.search(r'Original:\s*(https?://\S+)', str(attribution))
+    return m.group(1).rstrip('|').strip() if m else None
 
 
-def clean_wiki_text(content: str, max_len: int = 1000) -> str:
-    """Strip wiki markup to plain readable text."""
-    if not content:
-        return ""
-    text = re.sub(r'\{\{.*?\}\}', ' ', content, flags=re.DOTALL)
-    text = re.sub(r'\[\[(?:[^\]|]*\|)?([^\]]+)\]\]', r'\1', text)
-    text = re.sub(r'\s+', ' ', text).strip()
-    return text[:max_len]
-
-
-# UPDATED FROM EDA INSIGHTS ────────────────────────────────────────────────────
-
-def parse_rsnum_fields(content: str) -> dict:
-    """Extract all key=value pairs from the {{Rsnum}} template block."""
-    if not content:
-        return {}
-    m = re.search(r'\{\{Rsnum\s*\n(.*?)\}\}', content, re.DOTALL | re.IGNORECASE)
-    if not m:
-        return {}
-    fields = {}
-    for line in m.group(1).splitlines():
-        kv = re.match(r'\s*\|(\w+)\s*=\s*(.+)', line)
-        if kv:
-            fields[kv.group(1).strip()] = kv.group(2).strip()
-    return fields
-
-
-def extract_plain_summary(content: str, max_len: int = 1500) -> str:
+def build_llm_content(plain_text: str, gwas: list, pmids: list, omim: list) -> str | None:
     """
-    Extract the human-readable article body — plain text between template blocks.
-    This is the richest field for LLM context in the DNA Chat tool.
+    Build a single rich text field for LLM context by concatenating:
+      1. Plain text article body (with inline [PMID:id] markers)
+      2. GWAS associations summary
+      3. Literature references (PMID titles, top 5)
+      4. OMIM disease links
+    Returns None if no meaningful content is available.
     """
-    if not content:
-        return ""
-    text = re.sub(r'\{\{.*?\}\}', ' ', content, flags=re.DOTALL)
-    text = re.sub(r'\[\[(?:[^\]|]*\|)?([^\]]+)\]\]', r'\1', text)
-    text = re.sub(r'\s+', ' ', text).strip()
-    return text[:max_len]
+    parts = []
 
+    if plain_text and len(plain_text) > 30:
+        parts.append(plain_text)
+
+    if gwas:
+        lines = ['GWAS Associations:']
+        for g in gwas:
+            line = f"  - {g['trait']}"
+            if g.get('risk_allele'): line += f", risk allele: {g['risk_allele']}"
+            if g.get('or'):          line += f", OR={g['or']}"
+            if g.get('pval'):        line += f", p={g['pval']}"
+            if g.get('title'):       line += f" ({g['title'][:80]})"
+            lines.append(line)
+        parts.append('\n'.join(lines))
+
+    if pmids:
+        lines = ['Literature:']
+        for p in pmids[:5]:
+            title = p.get('title', '')
+            pmid  = p.get('pmid', '')
+            if title:
+                lines.append(f"  - {title[:120]} [PMID:{pmid}]")
+            elif pmid:
+                lines.append(f"  - [PMID:{pmid}]")
+        parts.append('\n'.join(lines))
+
+    if omim:
+        lines = ['OMIM:']
+        for o in omim[:3]:
+            desc = o.get('desc', '')
+            oid  = o.get('id', '')
+            if desc:
+                lines.append(f"  - {desc} (OMIM:{oid})")
+            else:
+                lines.append(f"  - OMIM:{oid}")
+        parts.append('\n'.join(lines))
+
+    return '\n\n'.join(parts) if parts else None
+
+
+# ─── ClinVar helpers ─────────────────────────────────────────────────────────
 
 def parse_review_stars(review_status: str) -> int:
     """Map ClinVar ReviewStatus string to NCBI star rating (0–4)."""
@@ -186,200 +244,347 @@ def load_genome(conn: sqlite3.Connection, genome_csv: Path = None, log=print) ->
     return rs_set
 
 
-# ─── Step 2: ClinVar — UPDATED FROM EDA INSIGHTS (added review_stars) ────────
-def build_clinvar(conn: sqlite3.Connection, rs_set: set, log=print) -> None:
-    """Collect all rows first → INSERT OR REPLACE to avoid duplicate rsid error."""
-    log("\n[2/6] Processing ClinVar variant_summary...")
+# ─── Step 2a: ClinVar — build preprocessed cache if missing ──────────────────
+def ensure_preprocessed_clinvar(log=print) -> None:
+    """
+    Build preprocessed_clinvar.db (slim filtered cache) from the best available source:
+      1. clinvar_raw.db  (SQLite, fastest)
+      2. variant_summary.txt.gz (gzip fallback, ~3 min)
+    Keeps only: Pathogenic/Likely pathogenic/drug_response/risk_factor
+                AND review criteria provided/expert panel/practice guideline.
+    """
+    if CLINVAR_PREPROCESSED.exists():
+        log(f"    [ClinVar] Using cached preprocessed DB: {CLINVAR_PREPROCESSED.name}")
+        return
+
+    CLINVAR_PREPROCESSED.parent.mkdir(parents=True, exist_ok=True)
+    pre_conn = sqlite3.connect(CLINVAR_PREPROCESSED)
+    pre_conn.execute("""
+        CREATE TABLE IF NOT EXISTS clinvar_filtered (
+            rsid         TEXT PRIMARY KEY,
+            clnsig       TEXT,
+            review_stars INTEGER,
+            gene         TEXT,
+            phenotypes   TEXT
+        )
+    """)
+
+    sig_pat = r'Pathogenic|Likely pathogenic|drug response|Risk factor'
+    rev_pat = r'criteria provided|expert panel|practice guideline'
+    seen    = set()
+    inserted = 0
     t0 = time.time()
+
+    if CLINVAR_RAW_DB.exists():
+        log(f"    [ClinVar] Building preprocessed cache from {CLINVAR_RAW_DB.name}...")
+        raw_conn = sqlite3.connect(CLINVAR_RAW_DB)
+        query = """
+            SELECT 'rs' || "RS# (dbSNP)" AS rsid,
+                   ClinicalSignificance, ReviewStatus, GeneSymbol, PhenotypeList
+            FROM variant_summary
+            WHERE ClinicalSignificance LIKE '%Pathogenic%'
+               OR ClinicalSignificance LIKE '%drug response%'
+               OR ClinicalSignificance LIKE '%Risk factor%'
+        """
+        rows_raw = raw_conn.execute(query).fetchall()
+        raw_conn.close()
+
+        rows = []
+        for rsid, clnsig, review_status, gene, phenotypes in rows_raw:
+            if not rsid.startswith('rs') or rsid == 'rsnan':
+                continue
+            clnsig_s = str(clnsig)
+            rev_s    = str(review_status)
+            if not re.search(sig_pat, clnsig_s, re.IGNORECASE):
+                continue
+            if not re.search(rev_pat, rev_s, re.IGNORECASE):
+                continue
+            if rsid not in seen:
+                seen.add(rsid)
+                rows.append((rsid, clnsig_s, parse_review_stars(rev_s), gene, phenotypes))
+
+        if rows:
+            pre_conn.executemany("INSERT OR IGNORE INTO clinvar_filtered VALUES (?,?,?,?,?)", rows)
+            inserted = len(rows)
+
+    elif CLINVAR_SUMMARY.exists():
+        log(f"    [ClinVar] Building preprocessed cache from {CLINVAR_SUMMARY.name} (slow)...")
+        usecols = ['RS# (dbSNP)', 'ClinicalSignificance', 'ReviewStatus',
+                   'GeneSymbol', 'PhenotypeList']
+        for chunk in pd.read_csv(CLINVAR_SUMMARY, compression='gzip', sep='\t',
+                                 usecols=usecols, chunksize=200_000, low_memory=False):
+            chunk['rsid'] = 'rs' + chunk['RS# (dbSNP)'].astype(str).str.replace(r'\.0$', '', regex=True)
+            chunk = chunk[chunk['rsid'].str.startswith('rs')]
+            chunk = chunk[
+                chunk['ClinicalSignificance'].astype(str).str.contains(sig_pat, case=False, na=False) &
+                chunk['ReviewStatus'].astype(str).str.contains(rev_pat, case=False, na=False)
+            ]
+            if chunk.empty:
+                continue
+            chunk['review_stars'] = chunk['ReviewStatus'].apply(parse_review_stars)
+            rows = []
+            for _, row in chunk.iterrows():
+                r = row['rsid']
+                if r not in seen:
+                    seen.add(r)
+                    rows.append((r, row['ClinicalSignificance'], row['review_stars'],
+                                 row['GeneSymbol'], row['PhenotypeList']))
+            if rows:
+                pre_conn.executemany("INSERT OR IGNORE INTO clinvar_filtered VALUES (?,?,?,?,?)", rows)
+                inserted += len(rows)
+
+    pre_conn.execute("CREATE INDEX IF NOT EXISTS idx_pre_rsid ON clinvar_filtered(rsid)")
+    pre_conn.commit()
+    pre_conn.close()
+    log(f"    [ClinVar] Preprocessed: {inserted:,} rows → {CLINVAR_PREPROCESSED.name}  [{time.time()-t0:.1f}s]")
+
+
+# ─── Step 2b: ClinVar — load from preprocessed cache into my_clinvar ─────────
+def build_clinvar(conn: sqlite3.Connection, rs_set: set, log=print) -> None:
+    log("\n[2/6] Processing ClinVar...")
+    t0 = time.time()
+
+    ensure_preprocessed_clinvar(log=log)
 
     conn.execute("DROP TABLE IF EXISTS my_clinvar")
     conn.execute("""
         CREATE TABLE my_clinvar (
-            rsid            TEXT PRIMARY KEY,
-            variation_id    INTEGER,
-            clnsig          TEXT,
-            review_status   TEXT,
-            review_stars    INTEGER,
-            gene            TEXT,
-            phenotypes      TEXT,
-            chromosome      TEXT,
-            position        INTEGER,
-            clnvc           TEXT,
-            clinvar_url     TEXT
+            rsid         TEXT PRIMARY KEY,
+            clnsig       TEXT,
+            review_stars INTEGER,
+            gene         TEXT,
+            phenotypes   TEXT,
+            llm_summary  TEXT
         )
     """)
 
-    usecols = ['RS# (dbSNP)', 'VariationID', 'ClinicalSignificance', 'ReviewStatus',
-               'GeneSymbol', 'PhenotypeList', 'Chromosome', 'PositionVCF', 'Type']
+    pre_conn = sqlite3.connect(CLINVAR_PREPROCESSED)
+    rs_list  = list(rs_set)
+    rows_raw = []
+    CHUNK    = 500
+    for i in range(0, len(rs_list), CHUNK):
+        batch        = rs_list[i:i + CHUNK]
+        placeholders = ",".join("?" * len(batch))
+        rows_raw    += pre_conn.execute(
+            f"SELECT rsid, clnsig, review_stars, gene, phenotypes "
+            f"FROM clinvar_filtered WHERE rsid IN ({placeholders})",
+            batch
+        ).fetchall()
+    pre_conn.close()
 
-    all_rows = []
-    seen = set()
-    chunksize = 200_000
-    processed_chunks = 0
+    rows = []
+    for rsid, clnsig, review_stars, gene, phenotypes in rows_raw:
+        parts = []
+        if gene and rsid:
+            parts.append(f"{gene} ({rsid}):")
+        if clnsig:
+            parts.append(clnsig + ".")
+        if phenotypes:
+            parts.append(f"Associated with: {phenotypes}.")
+        parts.append(f"Review quality: {review_stars}/4 stars.")
+        llm_summary = " ".join(parts)
+        rows.append((rsid, clnsig, review_stars, gene, phenotypes, llm_summary))
 
-    for chunk in pd.read_csv(CLINVAR_SUMMARY, compression='gzip', sep='\t',
-                             usecols=usecols, chunksize=chunksize, low_memory=False):
-        processed_chunks += 1
-        chunk = chunk.copy()
-
-        chunk['rsid'] = 'rs' + chunk['RS# (dbSNP)'].astype(str).str.replace(r'\.0$', '', regex=True)
-        chunk = chunk[chunk['rsid'].str.startswith('rs') & chunk['rsid'].isin(rs_set)]
-
-        if chunk.empty:
-            continue
-
-        sig_mask = chunk['ClinicalSignificance'].astype(str).str.contains(
-            'Pathogenic|Likely pathogenic|drug response|Risk factor', case=False, na=False)
-        rev_mask = chunk['ReviewStatus'].astype(str).str.contains(
-            'criteria provided|expert panel|practice guideline', case=False, na=False)
-        chunk = chunk[sig_mask & rev_mask]
-
-        if chunk.empty:
-            continue
-
-        chunk = chunk.rename(columns={
-            'VariationID': 'variation_id',
-            'ClinicalSignificance': 'clnsig',
-            'ReviewStatus': 'review_status',
-            'GeneSymbol': 'gene',
-            'PhenotypeList': 'phenotypes',
-            'Chromosome': 'chromosome',
-            'PositionVCF': 'position',
-            'Type': 'clnvc'
-        })
-        chunk['variation_id'] = pd.to_numeric(chunk['variation_id'], errors='coerce').astype('Int64')
-        chunk['position']     = pd.to_numeric(chunk['position'],     errors='coerce').astype('Int64')
-        chunk['clinvar_url']  = ("https://www.ncbi.nlm.nih.gov/clinvar/variation/"
-                                 + chunk['variation_id'].astype(str) + "/")
-        # UPDATED FROM EDA INSIGHTS: compute 0–4 quality stars from ReviewStatus
-        chunk['review_stars'] = chunk['review_status'].apply(parse_review_stars)
-
-        cols = ['rsid', 'variation_id', 'clnsig', 'review_status', 'review_stars',
-                'gene', 'phenotypes', 'chromosome', 'position', 'clnvc', 'clinvar_url']
-
-        for _, row in chunk[cols].iterrows():
-            r = row['rsid']
-            if r not in seen:
-                seen.add(r)
-                all_rows.append(tuple(row))
-
-    if all_rows:
-        conn.executemany(
-            "INSERT OR REPLACE INTO my_clinvar VALUES (?,?,?,?,?,?,?,?,?,?,?)",
-            all_rows
-        )
-        inserted = len(all_rows)
-    else:
-        inserted = 0
+    if rows:
+        conn.executemany("INSERT OR REPLACE INTO my_clinvar VALUES (?,?,?,?,?,?)", rows)
 
     conn.execute("CREATE INDEX IF NOT EXISTS idx_clinvar_rsid ON my_clinvar(rsid)")
     conn.commit()
-    log(f"    Done: {inserted:,} ClinVar variants inserted (from {processed_chunks} chunks)  [{time.time()-t0:.1f}s]")
+    log(f"    Done: {len(rows):,} ClinVar variants inserted  [{time.time()-t0:.1f}s]")
 
 
-# ─── Step 3: SNPedia — UPDATED FROM EDA INSIGHTS (new columns + real parsers) ─
+# ─── Step 3a: SNPedia — build preprocessed cache if missing ───────────────────
+def ensure_preprocessed_snpedia(log=print) -> None:
+    """
+    Build preprocessed_snpedia.db from SNPedia2025.db using the full template parser.
+    Extracts: magnitude, repute, llm_content (plain text + GWAS + literature + OMIM),
+    and snpedia_url. Cached — subsequent builds skip this step.
+    """
+    if SNPEDIA_PREPROCESSED.exists():
+        log(f"    [SNPedia] Using cached preprocessed DB: {SNPEDIA_PREPROCESSED.name}")
+        return
+
+    SNPEDIA_PREPROCESSED.parent.mkdir(parents=True, exist_ok=True)
+    pre_conn = sqlite3.connect(SNPEDIA_PREPROCESSED)
+    pre_conn.execute("""
+        CREATE TABLE IF NOT EXISTS snpedia_preprocessed (
+            rsid         TEXT PRIMARY KEY,
+            llm_content  TEXT,
+            snpedia_url  TEXT
+        )
+    """)
+
+    log(f"    [SNPedia] Building preprocessed cache from {SNPEDIA_DB.name}...")
+    t0 = time.time()
+
+    snp_conn = sqlite3.connect(SNPEDIA_DB)
+    cursor = snp_conn.execute("SELECT rsid, content, attribution FROM snps")
+
+    inserted = 0
+    batch = []
+    BATCH_SIZE = 2000
+
+    for rsid_raw, content, attribution in cursor:
+        if not content:
+            continue
+        # Skip HTML error pages
+        if content.lstrip().startswith(('<!DOCTYPE', '<html', '<HTML')):
+            continue
+
+        rsid_norm = (rsid_raw or '').strip().lower()
+        if not rsid_norm:
+            continue
+
+        # Parse all templates
+        templates = parse_templates(content)
+
+        # GWAS associations
+        gwas_list = to_list_of_dicts(templates.get('PMID Auto GWAS'))
+        gwas = []
+        for g in gwas_list:
+            trait = (g.get('Trait') or '').strip()
+            if trait:
+                gwas.append({
+                    'trait':       trait,
+                    'pval':        g.get('Pval', ''),
+                    'risk_allele': g.get('RiskAllele', ''),
+                    'or':          g.get('OR', ''),
+                    'pmid':        g.get('PMID', ''),
+                    'title':       g.get('Title', ''),
+                })
+
+        # Literature (PMID Auto)
+        pmid_list = to_list_of_dicts(templates.get('PMID Auto'))
+        pmids = []
+        seen_pmids = set()
+        for p in pmid_list:
+            pid = (p.get('PMID') or '').strip()
+            title = (p.get('Title') or '').strip()
+            if pid and pid not in seen_pmids:
+                seen_pmids.add(pid)
+                pmids.append({'pmid': pid, 'title': title})
+
+        # OMIM disease links
+        omim_list = to_list_of_dicts(templates.get('omim'))
+        omim = []
+        for o in omim_list:
+            oid = (o.get('id') or '').strip()
+            if oid:
+                omim.append({
+                    'id':   oid,
+                    'desc': (o.get('desc') or '').strip(),
+                })
+
+        # Plain text (wiki markup stripped, inline PMIDs preserved)
+        plain = extract_plain_text(content).strip()
+        plain = plain if len(plain) > 30 else None
+
+        # Combined LLM content field
+        llm = build_llm_content(plain, gwas, pmids, omim)
+
+        # URL from attribution
+        url = extract_snpedia_url(attribution)
+
+        # Skip records with no useful content
+        if llm is None:
+            continue
+
+        batch.append((rsid_norm, llm, url))
+
+        if len(batch) >= BATCH_SIZE:
+            pre_conn.executemany(
+                "INSERT OR IGNORE INTO snpedia_preprocessed VALUES (?,?,?)", batch)
+            inserted += len(batch)
+            batch = []
+
+    if batch:
+        pre_conn.executemany(
+            "INSERT OR IGNORE INTO snpedia_preprocessed VALUES (?,?,?)", batch)
+        inserted += len(batch)
+
+    snp_conn.close()
+    pre_conn.execute("CREATE INDEX IF NOT EXISTS idx_pre_snp_rsid ON snpedia_preprocessed(rsid)")
+    pre_conn.commit()
+    pre_conn.close()
+    log(f"    [SNPedia] Preprocessed: {inserted:,} rows -> {SNPEDIA_PREPROCESSED.name}  [{time.time()-t0:.1f}s]")
+
+
+# ─── Step 3b: SNPedia — load from preprocessed cache into my_snpedia ─────────
 def build_snpedia(conn: sqlite3.Connection, rs_set: set, log=print) -> None:
     log("\n[3/6] Processing SNPedia...")
     t0 = time.time()
 
+    ensure_preprocessed_snpedia(log=log)
+
     conn.execute("DROP TABLE IF EXISTS my_snpedia")
     conn.execute("""
         CREATE TABLE my_snpedia (
-            rsid             TEXT PRIMARY KEY,
-            magnitude        REAL,
-            repute           TEXT,
-            summary          TEXT,
-            gene             TEXT,
-            pmids            TEXT,
-            content          TEXT,
-            gene_rsnum       TEXT,
-            chromosome_rsnum TEXT,
-            position_rsnum   INTEGER,
-            gmaf             TEXT,
-            plain_summary    TEXT,
-            geno1            TEXT,
-            geno2            TEXT,
-            geno3            TEXT
+            rsid         TEXT PRIMARY KEY,
+            llm_content  TEXT,
+            snpedia_url  TEXT
         )
     """)
 
-    snp_conn = sqlite3.connect(SNPEDIA_DB)
-    rs_list = sorted(rs_set)
+    pre_conn = sqlite3.connect(SNPEDIA_PREPROCESSED)
+    rs_list  = list(rs_set)
     inserted = 0
-    CHUNK = 900
+    CHUNK    = 500
 
     for i in range(0, len(rs_list), CHUNK):
-        chunk = rs_list[i:i + CHUNK]
-        placeholders = ",".join("?" * len(chunk))
-        rows = snp_conn.execute(
-            f"SELECT rsid, content FROM snps WHERE LOWER(rsid) IN ({placeholders})",
-            chunk
+        batch        = rs_list[i:i + CHUNK]
+        placeholders = ",".join("?" * len(batch))
+        rows         = pre_conn.execute(
+            f"SELECT rsid, llm_content, snpedia_url "
+            f"FROM snpedia_preprocessed WHERE rsid IN ({placeholders})",
+            batch
         ).fetchall()
 
-        batch = []
-        for snp_rsid, content in rows:
-            if not content:
-                continue
-            rsid_lower = snp_rsid.lower()
-            magnitude  = extract_magnitude(content)
-            repute     = extract_repute(content)
-            summary    = extract_summary(content)
-            gene       = extract_gene(content)
-            pmids      = extract_pmids(content)
-            cleaned    = clean_wiki_text(content, max_len=1500)
-
-            # UPDATED FROM EDA INSIGHTS: parse {{Rsnum}} fields + plain article summary
-            rsnum       = parse_rsnum_fields(content)
-            gene_rsnum  = rsnum.get('Gene') or rsnum.get('Gene_s')
-            chrom_rsnum = rsnum.get('Chromosome')
-            try:
-                pos_rsnum = int(rsnum['position']) if rsnum.get('position') else None
-            except (ValueError, TypeError):
-                pos_rsnum = None
-            gmaf       = rsnum.get('GMAF')
-            plain_summ = extract_plain_summary(content, max_len=1500)
-            geno1      = rsnum.get('geno1')
-            geno2      = rsnum.get('geno2')
-            geno3      = rsnum.get('geno3')
-
-            batch.append((
-                rsid_lower, magnitude, repute, summary, gene, pmids, cleaned,
-                gene_rsnum, chrom_rsnum, pos_rsnum, gmaf, plain_summ,
-                geno1, geno2, geno3
-            ))
-
-        if batch:
+        if rows:
             conn.executemany(
-                "INSERT OR REPLACE INTO my_snpedia VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                batch
-            )
-            conn.commit()
-            inserted += len(batch)
+                "INSERT OR REPLACE INTO my_snpedia VALUES (?,?,?)", rows)
+            inserted += len(rows)
 
-        if i % 50_000 == 0 and i > 0:
-            log(f"    Processed {i:,} rsIDs… matched {inserted:,}")
-
-    snp_conn.close()
+    pre_conn.close()
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_snpedia_rsid ON my_snpedia(rsid)")
+    conn.commit()
     log(f"    Done: {inserted:,} SNPedia entries matched  [{time.time()-t0:.1f}s]")
 
 
-# ─── Step 4: ClinPGx (unchanged) ──────────────────────────────────────────────
+# ─── Step 4: ClinPGx ──────────────────────────────────────────────────────────
+def make_llm_summary(gene: str, rsid: str, user_gt: str, annotation_text: str,
+                     drugs: str, phenotype_category: str, phenotypes: str,
+                     evidence_level: str) -> str:
+    parts = []
+    if gene and rsid:
+        parts.append(f"{gene} ({rsid}, {user_gt})")
+    if annotation_text:
+        parts.append(annotation_text)
+    if drugs:
+        parts.append(f"Drug: {drugs}.")
+    if phenotype_category:
+        parts.append(f"Type: {phenotype_category}.")
+    if phenotypes:
+        parts.append(f"Disease context: {phenotypes}.")
+    parts.append(f"Evidence: {evidence_level}.")
+    return " ".join(parts)
+
+
 def build_clinpgx(conn: sqlite3.Connection, rs_set: set, log=print) -> None:
     log("\n[4/6] Processing ClinPGx...")
     t0 = time.time()
 
+    conn.execute("DROP TABLE IF EXISTS my_clinpgx")
     conn.execute("""
-        CREATE TABLE IF NOT EXISTS my_clinpgx (
-            id              INTEGER PRIMARY KEY AUTOINCREMENT,
-            rsid            TEXT,
-            user_genotype   TEXT,
-            gene            TEXT,
-            drugs           TEXT,
-            phenotypes      TEXT,
-            evidence_level  TEXT,
-            annotation_text TEXT,
-            allele_function TEXT,
-            pmids           TEXT
+        CREATE TABLE my_clinpgx (
+            rsid                TEXT,
+            user_genotype       TEXT,
+            gene                TEXT,
+            drugs               TEXT,
+            evidence_level      TEXT,
+            phenotype_category  TEXT,
+            annotation_text     TEXT,
+            llm_summary         TEXT,
+            clinpgx_url         TEXT
         )
     """)
     conn.execute("CREATE INDEX IF NOT EXISTS idx_clinpgx_rsid ON my_clinpgx(rsid)")
@@ -394,68 +599,61 @@ def build_clinpgx(conn: sqlite3.Connection, rs_set: set, log=print) -> None:
         return
 
     alleles_df = pd.read_csv(CLINPGX_ALLELES, sep="\t", dtype=str).fillna("")
-    evidence_df = pd.read_csv(CLINPGX_EVIDENCE, sep="\t", dtype=str).fillna("")
-
-    ev_pmids = evidence_df[evidence_df["PMID"] != ""]
-    pmids_grouped = ev_pmids.groupby("Summary Annotation ID")["PMID"].apply(
-        lambda x: ",".join(x.unique())
-    ).reset_index()
 
     rsids_str = "','".join(ann_df["rsid"].unique())
-    user_genome_df = pd.read_sql(f"SELECT rsid, genotype FROM genome WHERE rsid IN ('{rsids_str}')", conn)
+    user_genome_df = pd.read_sql(
+        f"SELECT rsid, genotype FROM genome WHERE rsid IN ('{rsids_str}')", conn)
     user_genotypes = dict(zip(user_genome_df["rsid"], user_genome_df["genotype"]))
 
-    rows = []
-    pmid_map = dict(zip(pmids_grouped["Summary Annotation ID"], pmids_grouped["PMID"]))
+    # Index alleles by annotation ID for fast lookup
+    alleles_idx = alleles_df.groupby("Summary Annotation ID")
 
+    rows = []
     for _, ann_row in ann_df.iterrows():
-        rsid = ann_row["rsid"]
-        ann_id = ann_row["Summary Annotation ID"]
-        user_gt = user_genotypes.get(rsid, "")
+        rsid           = ann_row["rsid"]
+        ann_id         = ann_row["Summary Annotation ID"]
+        user_gt        = user_genotypes.get(rsid, "")
         if not user_gt:
             continue
 
-        gene = ann_row["Gene"]
-        drugs = ann_row["Drug(s)"]
-        phenotypes = ann_row["Phenotype(s)"]
-        evidence_level = ann_row["Level of Evidence"]
-        pmids = pmid_map.get(ann_id, "")
+        gene               = ann_row["Gene"]
+        drugs              = ann_row["Drug(s)"]
+        phenotypes         = ann_row["Phenotype(s)"]
+        evidence_level     = ann_row["Level of Evidence"]
+        phenotype_category = ann_row["Phenotype Category"]
+        clinpgx_url        = ann_row.get("URL", "")
 
-        matched_alleles = alleles_df[alleles_df["Summary Annotation ID"] == ann_id]
-
+        # Match annotation text to user's actual genotype
         annotation_text = ""
-        allele_function = ""
-
-        if not matched_alleles.empty:
-            user_alleles = set(user_gt)
-            best_match = None
-            for _, al_row in matched_alleles.iterrows():
-                row_gt = al_row["Genotype/Allele"].replace("/", "").replace(";", "").replace(" ", "")
-                if set(row_gt) == user_alleles and len(row_gt) == len(user_gt):
-                    best_match = al_row
+        if ann_id in alleles_idx.groups:
+            matched = alleles_idx.get_group(ann_id)
+            best = None
+            for _, al in matched.iterrows():
+                row_gt = al["Genotype/Allele"].replace("/", "").replace(";", "").replace(" ", "")
+                if set(row_gt) == set(user_gt) and len(row_gt) == len(user_gt):
+                    best = al
                     break
-            if best_match is not None:
-                annotation_text = best_match["Annotation Text"]
-                allele_function = best_match.get("Allele Function", "")
-            else:
-                annotation_text = matched_alleles.iloc[0]["Annotation Text"]
-                allele_function = matched_alleles.iloc[0].get("Allele Function", "")
+            if best is None:
+                best = matched.iloc[0]
+            annotation_text = best["Annotation Text"]
 
-        rows.append((
-            rsid, user_gt, gene, drugs, phenotypes,
-            evidence_level, annotation_text, allele_function, pmids
-        ))
+        llm_summary = make_llm_summary(
+            gene, rsid, user_gt, annotation_text,
+            drugs, phenotype_category, phenotypes, evidence_level
+        )
+
+        rows.append((rsid, user_gt, gene, drugs, evidence_level,
+                     phenotype_category, annotation_text, llm_summary, clinpgx_url))
 
     conn.executemany(
-        "INSERT INTO my_clinpgx (rsid, user_genotype, gene, drugs, phenotypes, evidence_level, annotation_text, allele_function, pmids) "
-        "VALUES (?,?,?,?,?,?,?,?,?)",
+        "INSERT INTO my_clinpgx VALUES (?,?,?,?,?,?,?,?,?)",
         rows
     )
     conn.commit()
     log(f"    Done: {len(rows):,} ClinPGx rows inserted  [{time.time()-t0:.1f}s]")
 
 
-# ─── Step 5: my_variants — UPDATED FROM EDA INSIGHTS (new denormalized cols) ──
+# ─── Step 5: my_variants — unified denormalized table ─────────────────────────
 def build_my_variants(conn: sqlite3.Connection, log=print) -> None:
     log("\n[5/6] Building my_variants denormalized table...")
     t0 = time.time()
@@ -468,28 +666,65 @@ def build_my_variants(conn: sqlite3.Connection, log=print) -> None:
             g.genotype,
             g.chromosome,
             g.position,
+            -- Sources present
+            CASE WHEN cv.rsid IS NOT NULL THEN 1 ELSE 0 END AS in_clinvar,
+            CASE WHEN sp.rsid IS NOT NULL THEN 1 ELSE 0 END AS in_snpedia,
+            CASE WHEN cp.rsid IS NOT NULL THEN 1 ELSE 0 END AS in_clinpgx,
+            -- ClinVar fields
             cv.clnsig,
             cv.gene         AS cv_gene,
             cv.phenotypes   AS cv_disease,
-            NULL            AS cv_pmids,
-            cv.clinvar_url  AS cv_url,
             cv.review_stars,
-            sp.magnitude,
-            sp.repute,
-            sp.summary      AS snp_summary,
-            sp.gene         AS snp_gene,
-            sp.gene_rsnum,
-            sp.plain_summary,
-            sp.gmaf,
-            CASE WHEN cp.cnt > 0 THEN 1 ELSE 0 END AS has_drug_interaction,
-            cp.allele_function
+            -- Per-source LLM content columns (NULL = source has no data for this rsID)
+            cv.llm_summary                  AS cv_llm_content,
+            sp.llm_content                  AS sp_llm_content,
+            cp.best_cp_llm_summary          AS cpgx_llm_content,
+            -- Unified URL: prefer clinpgx (most actionable) > snpedia > clinvar fallback
+            COALESCE(cp.best_url, sp.snpedia_url) AS url,
+            -- ClinPGx drug info
+            cp.drugs,
+            cp.evidence_level,
+            cp.phenotype_categories,
+            cp.best_url     AS clinpgx_url
         FROM genome g
         LEFT JOIN my_clinvar cv ON g.rsid = cv.rsid
         LEFT JOIN my_snpedia sp ON g.rsid = sp.rsid
         LEFT JOIN (
             SELECT rsid,
-                   COUNT(*) AS cnt,
-                   GROUP_CONCAT(allele_function, '; ') AS allele_function
+                   GROUP_CONCAT(DISTINCT drugs) AS drugs,
+                   MIN(CASE evidence_level
+                       WHEN '1A' THEN 1 WHEN '1B' THEN 2
+                       WHEN '2A' THEN 3 WHEN '2B' THEN 4
+                       WHEN '3'  THEN 5 WHEN '4'  THEN 6 ELSE 7
+                   END) AS ev_rank,
+                   -- Keep the best evidence_level string
+                   CASE MIN(CASE evidence_level
+                       WHEN '1A' THEN 1 WHEN '1B' THEN 2
+                       WHEN '2A' THEN 3 WHEN '2B' THEN 4
+                       WHEN '3'  THEN 5 WHEN '4'  THEN 6 ELSE 7
+                   END)
+                       WHEN 1 THEN '1A' WHEN 2 THEN '1B'
+                       WHEN 3 THEN '2A' WHEN 4 THEN '2B'
+                       WHEN 5 THEN '3'  WHEN 6 THEN '4'
+                       ELSE NULL
+                   END AS evidence_level,
+                   GROUP_CONCAT(DISTINCT phenotype_category) AS phenotype_categories,
+                   -- Pick URL from the best-evidence row
+                   (SELECT clinpgx_url FROM my_clinpgx c2
+                    WHERE c2.rsid = my_clinpgx.rsid
+                    ORDER BY CASE c2.evidence_level
+                        WHEN '1A' THEN 1 WHEN '1B' THEN 2
+                        WHEN '2A' THEN 3 WHEN '2B' THEN 4
+                        WHEN '3'  THEN 5 WHEN '4'  THEN 6 ELSE 7
+                    END LIMIT 1) AS best_url,
+                   -- Pick llm_summary from the best-evidence row
+                   (SELECT llm_summary FROM my_clinpgx c3
+                    WHERE c3.rsid = my_clinpgx.rsid
+                    ORDER BY CASE c3.evidence_level
+                        WHEN '1A' THEN 1 WHEN '1B' THEN 2
+                        WHEN '2A' THEN 3 WHEN '2B' THEN 4
+                        WHEN '3'  THEN 5 WHEN '4'  THEN 6 ELSE 7
+                    END LIMIT 1) AS best_cp_llm_summary
             FROM my_clinpgx GROUP BY rsid
         ) cp ON g.rsid = cp.rsid
         WHERE cv.rsid IS NOT NULL
@@ -498,7 +733,6 @@ def build_my_variants(conn: sqlite3.Connection, log=print) -> None:
     """)
     conn.execute("CREATE INDEX IF NOT EXISTS idx_mv_rsid ON my_variants(rsid)")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_mv_clnsig ON my_variants(clnsig)")
-    conn.execute("CREATE INDEX IF NOT EXISTS idx_mv_magnitude ON my_variants(magnitude)")
     conn.commit()
 
     count = conn.execute("SELECT COUNT(*) FROM my_variants").fetchone()[0]
@@ -512,14 +746,14 @@ def create_views(conn: sqlite3.Connection, log=print) -> None:
         CREATE VIEW my_drug_interactions AS
         SELECT
             cp.rsid,
-            cp.user_genotype AS genotype,
+            cp.user_genotype       AS genotype,
             cp.gene,
             cp.drugs,
-            cp.phenotypes,
             cp.evidence_level,
+            cp.phenotype_category,
             cp.annotation_text,
-            cp.allele_function,
-            cp.pmids
+            cp.llm_summary,
+            cp.clinpgx_url
         FROM my_clinpgx cp
         ORDER BY
             CASE cp.evidence_level
@@ -533,29 +767,15 @@ def create_views(conn: sqlite3.Connection, log=print) -> None:
     conn.execute("DROP VIEW IF EXISTS my_pathogenic_variants")
     conn.execute("""
         CREATE VIEW my_pathogenic_variants AS
-        SELECT rsid, genotype, cv_gene AS gene, clnsig, cv_disease AS disease, cv_pmids AS pmids, cv_url AS clinvar_url
+        SELECT rsid, genotype, cv_gene AS gene, clnsig, cv_disease AS disease,
+               review_stars, url
         FROM my_variants
         WHERE clnsig IS NOT NULL
-        ORDER BY
-            CASE
-                WHEN clnsig LIKE '%Pathogenic%' THEN 1
-                WHEN clnsig LIKE '%risk_factor%' THEN 2
-                WHEN clnsig LIKE '%drug_response%' THEN 3
-                ELSE 4
-            END
-    """)
-
-    conn.execute("DROP VIEW IF EXISTS my_snpedia_hits")
-    conn.execute("""
-        CREATE VIEW my_snpedia_hits AS
-        SELECT rsid, genotype, snp_gene AS gene, magnitude, repute, snp_summary AS summary
-        FROM my_variants
-        WHERE magnitude IS NOT NULL
-        ORDER BY magnitude DESC
+        ORDER BY review_stars DESC
     """)
 
     conn.commit()
-    log("\n    Views created: my_drug_interactions, my_pathogenic_variants, my_snpedia_hits")
+    log("\n    Views created: my_drug_interactions, my_pathogenic_variants")
 
 
 # ─── Run build ────────────────────────────────────────────────────────────────
@@ -566,13 +786,18 @@ def run_build(genome_csv: Path = None, log=print) -> None:
     log("DNA Analysis Database Builder")
     log("=" * 60)
 
-    required = {"Genome CSV": csv_path, "ClinVar Summary": CLINVAR_SUMMARY,
-                "SNPedia DB": SNPEDIA_DB, "ClinPGx Ann": CLINPGX_ANN,
-                "ClinPGx Alleles": CLINPGX_ALLELES, "ClinPGx Ev": CLINPGX_EVIDENCE}
+    required = {"Genome CSV": csv_path, "SNPedia DB": SNPEDIA_DB,
+                "ClinPGx Ann": CLINPGX_ANN, "ClinPGx Alleles": CLINPGX_ALLELES}
     for name, p in required.items():
         if not p.exists():
             log(f"ERROR: Missing {name}: {p}")
             raise FileNotFoundError(f"Missing {name}: {p}")
+
+    # ClinVar: need at least one source
+    if not CLINVAR_PREPROCESSED.exists() and not CLINVAR_RAW_DB.exists() and not CLINVAR_SUMMARY.exists():
+        log(f"ERROR: Missing ClinVar source — need one of:\n"
+            f"  {CLINVAR_PREPROCESSED}\n  {CLINVAR_RAW_DB}\n  {CLINVAR_SUMMARY}")
+        raise FileNotFoundError("Missing ClinVar data")
 
     DB_PATH.parent.mkdir(parents=True, exist_ok=True)
     if DB_PATH.exists():

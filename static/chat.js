@@ -41,7 +41,7 @@ let activeTooltipTimer = null;
 
   // Tooltip dismiss
   document.addEventListener('click', e => {
-    if (!e.target.classList.contains('source-chip')) hideTooltip();
+    if (!e.target.closest('.source-link')) hideTooltip();
   });
   document.addEventListener('scroll', hideTooltip, { capture: true });
 })();
@@ -364,11 +364,22 @@ function createMessageEl(role) {
   avatar.className = `avatar ${role === 'user' ? 'user-avatar' : 'ai-avatar'}`;
   avatar.textContent = role === 'user' ? '👤' : '🧬';
 
+  const msgBody = document.createElement('div');
+  msgBody.className = 'message-body';
+
+  // Steps container (only used for assistant messages)
+  if (role === 'assistant') {
+    const stepsContainer = document.createElement('div');
+    stepsContainer.className = 'steps-container';
+    msgBody.appendChild(stepsContainer);
+  }
+
   const content = document.createElement('div');
   content.className = 'message-content';
 
+  msgBody.appendChild(content);
   wrapper.appendChild(avatar);
-  wrapper.appendChild(content);
+  wrapper.appendChild(msgBody);
   return wrapper;
 }
 
@@ -376,7 +387,11 @@ function appendAssistantMessage() {
   const el = createMessageEl('assistant');
   document.getElementById('messages').appendChild(el);
   scrollToBottom();
-  return el.querySelector('.message-content');
+  return {
+    contentEl: el.querySelector('.message-content'),
+    stepsEl: el.querySelector('.steps-container'),
+    bodyEl: el.querySelector('.message-body'),
+  };
 }
 
 function scrollToBottom() {
@@ -385,12 +400,77 @@ function scrollToBottom() {
 }
 
 
+// ── Step indicator helpers ─────────────────────────────────────────────────────
+const STEP_ICONS = {
+  thinking: '🧠',
+  querying: '🔍',
+  analyzing: '📊',
+  writing: '✍️',
+};
+
+function renderStep(stepsEl, step, label) {
+  // Mark the previous active step as done
+  const prev = stepsEl.querySelector('.step-item.active');
+  if (prev) {
+    prev.classList.remove('active');
+    prev.classList.add('done');
+    prev.querySelector('.step-icon').textContent = '✓';
+  }
+
+  // Create new step
+  const el = document.createElement('div');
+  el.className = 'step-item active';
+  el.dataset.step = step;
+  el.innerHTML = `<span class="step-icon">${STEP_ICONS[step] || '⏳'}</span><span class="step-label">${label}</span>`;
+  stepsEl.appendChild(el);
+}
+
+function finalizeSteps(stepsEl) {
+  const active = stepsEl.querySelector('.step-item.active');
+  if (active) {
+    active.classList.remove('active');
+    active.classList.add('done');
+    active.querySelector('.step-icon').textContent = '✓';
+  }
+}
+
+// ── SQL toggle helper ─────────────────────────────────────────────────────────
+function renderSqlToggle(bodyEl, sqlEvents) {
+  if (!sqlEvents.length) return;
+
+  const details = document.createElement('details');
+  details.className = 'sql-toggle';
+
+  const summary = document.createElement('summary');
+  summary.innerHTML = `🔍 SQL Queries (${sqlEvents.length})`;
+  details.appendChild(summary);
+
+  for (const sql of sqlEvents) {
+    const queryDiv = document.createElement('div');
+    queryDiv.className = 'sql-query';
+    queryDiv.textContent = sql.query;
+    details.appendChild(queryDiv);
+
+    if (sql.result) {
+      const resultDiv = document.createElement('div');
+      resultDiv.className = 'sql-result';
+      const resultText = typeof sql.result === 'string'
+        ? sql.result
+        : JSON.stringify(sql.result, null, 2);
+      resultDiv.textContent = resultText;
+      details.appendChild(resultDiv);
+    }
+  }
+
+  bodyEl.appendChild(details);
+}
+
 // ── Streaming ─────────────────────────────────────────────────────────────────
 async function streamAnswer(question) {
   isStreaming = true;
   document.getElementById('send-btn').disabled = true;
 
-  const contentEl = appendAssistantMessage();
+  const { contentEl, stepsEl, bodyEl } = appendAssistantMessage();
 
   const cursorEl = document.createElement('span');
   cursorEl.className = 'cursor';
@@ -398,7 +478,8 @@ async function streamAnswer(question) {
 
   let rawText = '';
   let sources = [];
-  let sqlShown = false;
+  let sqlEvents = [];
+  let sourceMap = {};
 
   try {
     const response = await fetch('/chat', {
@@ -427,28 +508,38 @@ async function streamAnswer(question) {
         let chunk;
         try { chunk = JSON.parse(raw); } catch { continue; }
 
-        if (chunk.type === 'text') {
-          rawText += chunk.text;
-          contentEl.innerHTML = '';
-          renderMarkdown(contentEl, rawText);
-          contentEl.appendChild(cursorEl);
+        if (chunk.type === 'step') {
+          renderStep(stepsEl, chunk.step, chunk.label);
           scrollToBottom();
 
-        } else if (chunk.type === 'sql') {
-          if (!sqlShown) {
-            const sqlContainer = document.createElement('div');
-            sqlContainer.innerHTML = `<div class="sql-label">Running SQL query…</div>`;
-            contentEl.before(sqlContainer);
-            sqlShown = true;
+        } else if (chunk.type === 'text') {
+          rawText += chunk.text;
+          // Batch markdown re-renders to avoid O(n²) on every token
+          if (!contentEl._renderPending) {
+            contentEl._renderPending = true;
+            requestAnimationFrame(() => {
+              contentEl._renderPending = false;
+              contentEl.innerHTML = '';
+              renderMarkdown(contentEl, rawText, [], sourceMap);
+              contentEl.appendChild(cursorEl);
+              scrollToBottom();
+            });
           }
+
+        } else if (chunk.type === 'sql') {
+          sqlEvents.push(chunk);
 
         } else if (chunk.type === 'sources') {
           sources = chunk.sources || [];
+          // Build source map for URL lookup
+          for (const s of sources) {
+            sourceMap[`${s.rsid}:${s.type}`] = s;
+          }
 
         } else if (chunk.type === 'error') {
           rawText += `\n\n⚠️ Error: ${chunk.message}`;
           contentEl.innerHTML = '';
-          renderMarkdown(contentEl, rawText);
+          renderMarkdown(contentEl, rawText, [], sourceMap);
         }
       }
     }
@@ -457,8 +548,11 @@ async function streamAnswer(question) {
     rawText += `\n\n⚠️ Connection error: ${err.message}`;
   }
 
+  // Final render
+  finalizeSteps(stepsEl);
   contentEl.innerHTML = '';
-  renderMarkdown(contentEl, rawText, sources);
+  renderMarkdown(contentEl, rawText, sources, sourceMap);
+  renderSqlToggle(bodyEl, sqlEvents);
   scrollToBottom();
 
   isStreaming = false;
@@ -468,40 +562,57 @@ async function streamAnswer(question) {
 
 
 // ── Markdown → HTML ───────────────────────────────────────────────────────────
-function renderMarkdown(el, text, sources = []) {
-  // 1. Extract [src:rsid:type] markers into safe placeholders
+function renderMarkdown(el, text, sources = [], sourceMap = {}) {
+  // 1. Extract explicit [src:rsid:type] markers → placeholders
   const chips = [];
-  const withPlaceholders = text.replace(
+  let processed = text.replace(
     /\[src:([^:\]]+):([^\]]+)\]/g,
     (_, rsid, type) => {
       const idx = chips.length;
-      const label = chipLabel(type);
-      chips.push({ rsid: rsid.toLowerCase(), type: type.toLowerCase(), label });
+      const key = `${rsid.toLowerCase()}:${type.toLowerCase()}`;
+      const srcInfo = sourceMap[key] || {};
+      chips.push({
+        rsid: rsid.toLowerCase(),
+        type: type.toLowerCase(),
+        url: srcInfo.url || '#',
+        label: chipTypeLabel(type),
+      });
       return `XCHIP${idx}X`;
     }
   );
 
-  // 2. Escape HTML, then apply all markdown transforms
-  let html = escapeHtml(withPlaceholders)
-    .replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>')
-    .replace(/(?<!\*)\*([^*\n]+)\*(?!\*)/g, '<em>$1</em>')
-    .replace(/`([^`]+)`/g, '<code>$1</code>')
-    .replace(/^### (.+)$/gm, '<h4>$1</h4>')
-    .replace(/^## (.+)$/gm, '<h3>$1</h3>')
-    .replace(/^\s*[•\-\*] (.+)$/gm, '<li>$1</li>')
-    .replace(/^\d+\. (.+)$/gm, '<li>$1</li>')
-    .replace(/\n{2,}/g, '</p><p>')
-    .replace(/\n/g, '<br>');
+  // 2. Auto-inject chips for bare rsXXXXX mentions that exist in sourceMap
+  const seenRsids = new Set(chips.map(c => c.rsid));
+  processed = processed.replace(/\b(rs\d+)\b/gi, (match, rsid) => {
+    const lcRsid = rsid.toLowerCase();
+    if (seenRsids.has(lcRsid)) return match; // already cited
+    for (const type of ['clinpgx', 'clinvar', 'snpedia']) {
+      if (sourceMap[`${lcRsid}:${type}`]) {
+        const idx = chips.length;
+        chips.push({
+          rsid: lcRsid,
+          type,
+          url: sourceMap[`${lcRsid}:${type}`].url || '#',
+          label: chipTypeLabel(type),
+        });
+        seenRsids.add(lcRsid);
+        return match + `XCHIP${idx}X`;
+      }
+    }
+    return match;
+  });
 
-  html = html.replace(/(<li>.*?<\/li>)(\s*<li>)/gs, '$1$2');
-  html = '<p>' + html + '</p>';
-  html = html.replace(/(<li>(?:.*?<\/li>)+)/gs, '<ul>$1</ul>');
-  html = html.replace(/<p>\s*<\/p>/g, '');
+  // 3. Escape HTML then render with marked.js
+  const escaped = escapeHtml(processed);
+  marked.use({ gfm: true, breaks: false });
+  let html = marked.parse(escaped);
 
-  // 3. Inject chip HTML LAST — after all regex processing is done
+  // 4. Inject SVG chip links LAST — after all parsing is done
+  const linkSvg = `<svg class="source-link-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M6.5 8.5a3 3 0 0 0 4.2.4l2-2a3 3 0 0 0-4.2-4.2L7.2 4"/><path d="M9.5 7.5a3 3 0 0 0-4.2-.4l-2 2a3 3 0 0 0 4.2 4.2L8.8 12"/></svg>`;
   chips.forEach((chip, i) => {
+    const tooltipTitle = `${chip.label} — ${chip.rsid}`;
     html = html.replace(`XCHIP${i}X`,
-      `<span class="source-chip chip-${chip.type}" data-rsid="${chip.rsid}" data-type="${chip.type}" onmouseenter="showTooltip(event,this)" onmouseleave="scheduleHideTooltip()">${chip.label}</span>`
+      `<a class="source-link chip-${chip.type}" href="${chip.url}" target="_blank" rel="noopener" title="${tooltipTitle}" data-rsid="${chip.rsid}" data-type="${chip.type}" onmouseenter="showTooltip(event,this)" onmouseleave="scheduleHideTooltip()" onclick="event.stopPropagation()">${linkSvg}</a>`
     );
   });
 
@@ -516,7 +627,7 @@ function escapeHtml(str) {
     .replace(/"/g, '&quot;');
 }
 
-function chipLabel(type) {
+function chipTypeLabel(type) {
   const labels = {
     clinpgx: '💊 ClinPGx',
     clinvar: '🔬 ClinVar',
@@ -596,7 +707,7 @@ function renderClinPGxTooltip(rsid, data) {
 
   const byDrug = {};
   for (const r of rows) {
-    const drug = r.chemicals || '—';
+    const drug = r.drugs || '—';
     if (!byDrug[drug]) byDrug[drug] = [];
     byDrug[drug].push(r);
   }
@@ -605,10 +716,10 @@ function renderClinPGxTooltip(rsid, data) {
     html += `<div style="margin-top:8px;border-top:1px solid var(--border);padding-top:6px">`;
     html += tooltipRow('Drug', drug);
     html += tooltipRow('Gene', entries[0].gene || '—');
-    html += tooltipRow('Effect', entries[0].interaction_type || '—');
+    html += tooltipRow('Category', entries[0].phenotype_category || '—');
     const lvl = entries[0].evidence_level || '—';
     html += tooltipRow('Evidence', `<span class="evidence-${lvl}">${lvl}</span>`);
-    if (entries[0].phenotypes) html += tooltipRow('Phenotype', entries[0].phenotypes);
+    if (entries[0].annotation_text) html += tooltipRow('Annotation', truncate(entries[0].annotation_text, 120));
     html += '</div>';
   }
 
@@ -626,13 +737,9 @@ function renderClinVarTooltip(rsid, data) {
   html += tooltipRow('Genotype', d.genotype || '—');
   html += tooltipRow('Gene', d.gene || '—');
   html += tooltipRow('Significance', d.clnsig || '—');
-  if (d.disease) html += tooltipRow('Disease', truncate(d.disease, 80));
-
-  if (d.pmids) {
-    const pmids = d.pmids.split(',').slice(0, 3);
-    const links = pmids.map(p => `<a href="https://pubmed.ncbi.nlm.nih.gov/${p.trim()}" target="_blank">PMID:${p.trim()} ↗</a>`).join(' ');
-    html += tooltipRow('Papers', links);
-  }
+  const stars = d.review_stars != null ? `${'★'.repeat(d.review_stars)}${'☆'.repeat(4 - d.review_stars)} (${d.review_stars}/4)` : '—';
+  html += tooltipRow('Review', stars);
+  if (d.phenotypes) html += tooltipRow('Disease', truncate(d.phenotypes, 120));
 
   html += `<div style="margin-top:8px;font-size:11px;color:var(--text-muted)">
     <a href="https://www.ncbi.nlm.nih.gov/snp/${rsid}" target="_blank">dbSNP ↗</a> &nbsp;
@@ -647,20 +754,11 @@ function renderSNPediaTooltip(rsid, data) {
 
   let html = `<h4>📖 SNPedia — ${rsid}</h4>`;
   html += tooltipRow('Genotype', d.genotype || '—');
-  if (d.gene) html += tooltipRow('Gene', d.gene);
-  if (d.magnitude !== null && d.magnitude !== undefined)
-    html += tooltipRow('Magnitude', `${d.magnitude}/10`);
-  if (d.repute) html += tooltipRow('Repute', d.repute);
-  if (d.summary) html += tooltipRow('Summary', truncate(d.summary, 120));
+  if (d.llm_content) html += tooltipRow('Summary', truncate(d.llm_content, 200));
 
-  if (d.pmids) {
-    const pmids = d.pmids.split(',').slice(0, 2);
-    const links = pmids.map(p => `<a href="https://pubmed.ncbi.nlm.nih.gov/${p.trim()}" target="_blank">PMID:${p.trim()} ↗</a>`).join(' ');
-    html += tooltipRow('Papers', links);
-  }
-
+  const url = d.snpedia_url || `https://snpedia.com/index.php/${rsid}`;
   html += `<div style="margin-top:8px;font-size:11px;color:var(--text-muted)">
-    <a href="https://snpedia.com/index.php/${rsid}" target="_blank">SNPedia ↗</a>
+    <a href="${url}" target="_blank">SNPedia ↗</a>
   </div>`;
   return html;
 }

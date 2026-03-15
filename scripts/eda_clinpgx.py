@@ -1,188 +1,128 @@
+"""
+EDA & raw database builder for all ClinPGx TSV files.
+Loads every file as-is (no transformation) so you can see
+exactly what's in data/raw/clinpgx/.
+
+Output DB: db/clinpgx_raw.db
+Tables:
+  clinical_variants      ← clinicalVariants/clinicalVariants.tsv
+  summary_annotations    ← summaryAnnotations/summary_annotations.tsv
+  summary_ann_alleles    ← summaryAnnotations/summary_ann_alleles.tsv
+  summary_ann_evidence   ← summaryAnnotations/summary_ann_evidence.tsv
+  summary_ann_history    ← summaryAnnotations/summary_ann_history.tsv
+"""
+
 import pandas as pd
 import sqlite3
-import os
 from pathlib import Path
-import matplotlib.pyplot as plt
 
-# Dynamic paths based on script location
 SCRIPT_DIR = Path(__file__).parent.resolve()
-DATA_DIR   = SCRIPT_DIR / ".." / "data" / "raw" / "summaryAnnotations"
-OUTPUT_DIR = SCRIPT_DIR / ".." / "output"
-DB_DIR     = SCRIPT_DIR / ".." / "db"
-OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
-DB_DIR.mkdir(parents=True, exist_ok=True)
+BASE_DIR   = SCRIPT_DIR / ".." / "data" / "raw" / "clinpgx"
+DB_PATH    = SCRIPT_DIR / ".." / "db" / "clinpgx_raw.db"
+
+(SCRIPT_DIR / ".." / "db").mkdir(parents=True, exist_ok=True)
+
+FILES = [
+    ("clinical_variants",   BASE_DIR / "clinicalVariants"   / "clinicalVariants.tsv"),
+    ("summary_annotations", BASE_DIR / "summaryAnnotations" / "summary_annotations.tsv"),
+    ("summary_ann_alleles", BASE_DIR / "summaryAnnotations" / "summary_ann_alleles.tsv"),
+    ("summary_ann_evidence",BASE_DIR / "summaryAnnotations" / "summary_ann_evidence.tsv"),
+    # summary_ann_history  → audit trail only, no variant data
+    # drug_labels_by_gene  → gene-level only, no rsIDs
+    ("relationships",       BASE_DIR / "relationships"      / "relationships.tsv"),
+    ("drug_labels",         BASE_DIR / "drugLabels"         / "drugLabels.tsv"),
+    ("occurrences",         BASE_DIR / "occurrences"        / "occurrences.tsv"),
+    ("var_drug_ann",        BASE_DIR / "variantAnnotations" / "var_drug_ann.tsv"),
+    ("var_fa_ann",          BASE_DIR / "variantAnnotations" / "var_fa_ann.tsv"),
+    ("var_pheno_ann",       BASE_DIR / "variantAnnotations" / "var_pheno_ann.tsv"),
+    # study_parameters → no rsIDs, only statistical metadata
+]
+
+
+def sep(title="", char="=", width=80):
+    if title:
+        print(f"\n{char*4} {title} {char*(width - len(title) - 6)}")
+    else:
+        print(char * width)
+
+
+def load_and_inspect(table_name: str, file_path: Path, conn: sqlite3.Connection):
+    sep(f"TABLE: {table_name}")
+    if not file_path.exists():
+        print(f"  ❌ File not found: {file_path}")
+        return None
+
+    df = pd.read_csv(file_path, sep="\t", low_memory=False, keep_default_na=False, na_values=[""])
+    df.to_sql(table_name, conn, if_exists="replace", index=False)
+
+    print(f"  File   : {file_path.name}")
+    print(f"  Rows   : {len(df):,}")
+    print(f"  Columns: {len(df.columns)}")
+
+    # Schema
+    print("\n  COLUMNS (name | dtype | non-null | unique | sample values)")
+    print("  " + "-"*76)
+    for col in df.columns:
+        non_null = df[col].notna().sum()
+        n_unique = df[col].nunique(dropna=True)
+        samples  = df[col].dropna().unique()[:3]
+        sample_s = " | ".join(str(s)[:40] for s in samples)
+        print(f"  {col:<35} {str(df[col].dtype):<8} {non_null:>6}/{len(df):<6} u={n_unique:<6} e.g.: {sample_s}")
+
+    # Value distribution for low-cardinality columns (<=30 unique non-null)
+    print("\n  VALUE DISTRIBUTIONS (columns with <=30 unique values)")
+    print("  " + "-"*76)
+    printed_any = False
+    for col in df.columns:
+        n_unique = df[col].nunique(dropna=True)
+        if 0 < n_unique <= 30:
+            counts = df[col].value_counts(dropna=False)
+            print(f"\n  [{col}]")
+            for val, cnt in counts.items():
+                pct = cnt / len(df) * 100
+                print(f"    {str(val):<45} {cnt:>6}  ({pct:5.1f}%)")
+            printed_any = True
+    if not printed_any:
+        print("  (none — all columns have >30 unique values)")
+
+    # Sample rows
+    #print("\n  FIRST 3 ROWS (transposed)")
+    #print("  " + "-"*76)
+    #for i, row in df.head(3).iterrows():
+    #    print(f"\n  -- Row {i} --")
+    #    for col, val in row.items():
+    #        print(f"    {col:<35}: {str(val)[:80]}")
+
+    return df
 
 
 def main():
-    print("\n" + "="*80)
-    print("EXPLORATORY DATA ANALYSIS - ClinPGx Summary Annotations")
-    print("="*80)
+    sep("ClinPGx RAW DATABASE BUILDER", char="=")
+    print(f"  DB: {DB_PATH.resolve()}")
 
-    if not DATA_DIR.exists():
-        print(f"❌ Directory not found: {DATA_DIR}")
-        print("   Download summaryAnnotations.zip from PharmGKB and extract there.")
-        return
+    conn = sqlite3.connect(DB_PATH)
 
-    db_path = DB_DIR / "clinpgx_summary.db"
-    conn = sqlite3.connect(db_path)
-    print(f"📁 EDA database: {db_path}\n")
+    tables = {}
+    for table_name, file_path in FILES:
+        df = load_and_inspect(table_name, file_path, conn)
+        if df is not None:
+            tables[table_name] = df
 
-    files_to_process = [
-        "summary_annotations.tsv",
-        "summary_ann_alleles.tsv",
-        "summary_ann_evidence.tsv",
-        "summary_ann_history.tsv",
-    ]
-
-    for file_name in files_to_process:
-        file_path = DATA_DIR / file_name
-        if not file_path.exists():
-            print(f"⚠️  File not found: {file_name}")
-            continue
-
-        print(f"--- Processing {file_name} ---")
-        try:
-            df = pd.read_csv(file_path, sep='\t', low_memory=False)
-            table_name = file_name.replace('.tsv', '')
-            df.to_sql(table_name, conn, if_exists='replace', index=False)
-            print(f"✓ Saved {len(df):,} rows × {len(df.columns)} cols → table '{table_name}'")
-            print(f"  Columns: {', '.join(df.columns)}")
-
-            if table_name == 'summary_annotations':
-                if 'Level of Evidence' in df.columns:
-                    print("\n> Level of Evidence Distribution:")
-                    print(df['Level of Evidence'].value_counts(dropna=False).to_string())
-                if 'Phenotype Category' in df.columns:
-                    print("\n> Phenotype Category Distribution:")
-                    print(df['Phenotype Category'].value_counts(dropna=False).to_string())
-                if 'Drug(s)' in df.columns:
-                    print("\n> Top 15 Drugs:")
-                    print(df['Drug(s)'].value_counts().head(15).to_string())
-
-            elif table_name == 'summary_ann_alleles':
-                if 'Allele Function' in df.columns:
-                    print("\n> Allele Function Distribution:")
-                    print(df['Allele Function'].value_counts(dropna=False).to_string())
-                if 'Annotation Text' in df.columns:
-                    non_null = df['Annotation Text'].notna().sum()
-                    pct = non_null / len(df) * 100
-                    print(f"\n> Annotation Text: {non_null:,}/{len(df):,} rows have text ({pct:.1f}%)")
-                    sample = df[df['Annotation Text'].notna()]['Annotation Text'].iloc[0]
-                    print(f"  Sample: {sample[:300]}")
-                if 'Summary Annotation ID' in df.columns:
-                    print(f"\n> Unique annotation IDs in alleles table: "
-                          f"{df['Summary Annotation ID'].nunique():,}")
-
-            elif table_name == 'summary_ann_evidence':
-                if 'Evidence Type' in df.columns:
-                    print("\n> Evidence Type Distribution:")
-                    print(df['Evidence Type'].value_counts(dropna=False).to_string())
-
-            print("\n> First Record Sample:")
-            print(df.head(1).T.to_string(header=False))
-            print("-"*80 + "\n")
-
-        except Exception as e:
-            print(f"❌ Error processing {file_name}: {e}")
-
-    # === CSV Export ===
-    print("="*50)
-    print("📄 CSV SUMMARY EXPORT")
-    print("="*50)
-
-    csv_path = None
-    try:
-        df_ann    = pd.read_sql("SELECT * FROM summary_annotations",  conn)
-        df_allele = pd.read_sql("SELECT * FROM summary_ann_alleles",  conn)
-
-        rows = []
-
-        if 'Level of Evidence' in df_ann.columns:
-            for val, cnt in df_ann['Level of Evidence'].value_counts(dropna=False).items():
-                rows.append({'file': 'summary_annotations', 'column': 'Level of Evidence',
-                             'value': str(val), 'count': int(cnt),
-                             'pct': round(cnt / len(df_ann) * 100, 2)})
-
-        if 'Phenotype Category' in df_ann.columns:
-            for val, cnt in df_ann['Phenotype Category'].value_counts(dropna=False).head(20).items():
-                rows.append({'file': 'summary_annotations', 'column': 'Phenotype Category',
-                             'value': str(val), 'count': int(cnt),
-                             'pct': round(cnt / len(df_ann) * 100, 2)})
-
-        if 'Drug(s)' in df_ann.columns:
-            for val, cnt in df_ann['Drug(s)'].value_counts().head(20).items():
-                rows.append({'file': 'summary_annotations', 'column': 'Drug(s)',
-                             'value': str(val), 'count': int(cnt),
-                             'pct': round(cnt / len(df_ann) * 100, 2)})
-
-        if 'Allele Function' in df_allele.columns:
-            for val, cnt in df_allele['Allele Function'].value_counts(dropna=False).items():
-                rows.append({'file': 'summary_ann_alleles', 'column': 'Allele Function',
-                             'value': str(val), 'count': int(cnt),
-                             'pct': round(cnt / len(df_allele) * 100, 2)})
-
-        if 'Annotation Text' in df_allele.columns:
-            non_null = int(df_allele['Annotation Text'].notna().sum())
-            rows.append({'file': 'summary_ann_alleles', 'column': 'Annotation Text',
-                         'value': 'has_text', 'count': non_null,
-                         'pct': round(non_null / len(df_allele) * 100, 2)})
-
-        csv_path = OUTPUT_DIR / 'clinpgx_key_columns.csv'
-        pd.DataFrame(rows).to_csv(csv_path, index=False)
-        print(f"✅ Saved: {csv_path}")
-
-    except Exception as e:
-        print(f"❌ CSV export failed: {e}")
-
-    # === Chart ===
-    try:
-        df_ann = pd.read_sql("SELECT * FROM summary_annotations", conn)
-        if 'Level of Evidence' in df_ann.columns:
-            counts = df_ann['Level of Evidence'].value_counts().sort_index()
-            plt.figure(figsize=(10, 6))
-            counts.plot(kind='bar', color='#6c63ff', edgecolor='black', alpha=0.8)
-            plt.title('ClinPGx — Annotations by Level of Evidence', fontsize=14, fontweight='bold')
-            plt.xlabel('Level of Evidence', fontsize=12, fontweight='bold')
-            plt.ylabel('Number of Annotations', fontsize=12, fontweight='bold')
-            plt.grid(axis='y', linestyle='--', alpha=0.7)
-            plt.xticks(rotation=0)
-            for i, v in enumerate(counts):
-                plt.text(i, v + counts.max() * 0.01, str(v), ha='center')
-            plt.tight_layout()
-            chart_path = OUTPUT_DIR / 'clinpgx_evidence_levels.png'
-            plt.savefig(chart_path, dpi=150, bbox_inches='tight')
-            print(f"✅ Chart saved: {chart_path}")
-    except Exception as e:
-        print(f"Could not generate chart: {e}")
-
-    # === Schema Recommendation ===
-    print("\n" + "="*80)
-    print("📐 SCHEMA RECOMMENDATION  →  TABLE: my_clinpgx")
-    print("="*80)
-    schema = [
-        ("id",              "INTEGER PRIMARY KEY AUTOINCREMENT", ""),
-        ("rsid",            "TEXT",    ""),
-        ("user_genotype",   "TEXT",    "genotype observed in this person's genome"),
-        ("gene",            "TEXT",    "from summary_annotations.Gene"),
-        ("drugs",           "TEXT",    "from summary_annotations.Drug(s)"),
-        ("phenotypes",      "TEXT",    "from summary_annotations.Phenotype(s)"),
-        ("evidence_level",  "TEXT",    "1A/1B/2A/2B/3/4 — sort by this first"),
-        ("annotation_text", "TEXT",    "← from summary_ann_alleles.Annotation Text (per-genotype text)"),
-        ("allele_function", "TEXT",    "← from summary_ann_alleles.Allele Function"),
-        ("pmids",           "TEXT",    "from summary_ann_evidence.PMID"),
-    ]
-    for col, dtype, note in schema:
-        print(f"  {col:<20} {dtype:<40} {note}")
-    print()
-    print("  JOIN KEY:  summary_annotations.Summary Annotation ID")
-    print("             ↕  summary_ann_alleles.Summary Annotation ID")
-    print("  Match allele by: Genotype/Allele column ↔ user genotype")
-    print("  annotation_text + allele_function are per-genotype — most valuable for LLM context.")
+    # Cross-table join health check
+    if "summary_annotations" in tables and "summary_ann_alleles" in tables:
+        sep("JOIN HEALTH CHECK", char="-")
+        ann_ids   = set(tables["summary_annotations"]["Summary Annotation ID"].dropna().astype(str))
+        allele_ids= set(tables["summary_ann_alleles"]["Summary Annotation ID"].dropna().astype(str))
+        print(f"  summary_annotations IDs    : {len(ann_ids):,}")
+        print(f"  summary_ann_alleles IDs    : {len(allele_ids):,}")
+        print(f"  Matched (inner join)       : {len(ann_ids & allele_ids):,}")
+        print(f"  Only in annotations        : {len(ann_ids - allele_ids):,}")
+        print(f"  Only in alleles            : {len(allele_ids - ann_ids):,}")
 
     conn.close()
-    print(f"\n🎉 Done! EDA database: {db_path}")
-    if csv_path:
-        print(f"   CSV summary:       {csv_path}")
+    sep("DONE")
+    print(f"  DB saved to: {DB_PATH.resolve()}")
+    print(f"  Tables     : {', '.join(t for t, _ in FILES)}")
 
 
 if __name__ == "__main__":

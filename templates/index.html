@@ -116,10 +116,10 @@
           <strong>👋 Welcome!</strong> Ask me anything about your genome.<br><br>
           <strong>Try these:</strong>
           <ul class="suggestion-list">
-            <li><button class="suggestion" onclick="sendSuggestion(this)">What drug interactions do I have?</button></li>
+            <li><button class="suggestion" onclick="sendSuggestion(this)">What are my strongest drug-gene interactions?</button></li>
             <li><button class="suggestion" onclick="sendSuggestion(this)">Do I have any BRCA1 or BRCA2 variants?</button></li>
-            <li><button class="suggestion" onclick="sendSuggestion(this)">Is it safe for me to take warfarin?</button></li>
-            <li><button class="suggestion" onclick="sendSuggestion(this)">What's my highest risk SNP?</button></li>
+            <li><button class="suggestion" onclick="sendSuggestion(this)">Am I sensitive to warfarin?</button></li>
+            <li><button class="suggestion" onclick="sendSuggestion(this)">What are my most clinically significant variants?</button></li>
             <li><button class="suggestion" onclick="sendSuggestion(this)">Tell me about rs9923231</button></li>
           </ul>
         </div>
@@ -151,6 +151,7 @@
 <!-- Tooltip container -->
 <div id="tooltip" class="tooltip" style="display:none"></div>
 
+<script src="https://cdn.jsdelivr.net/npm/marked@12/marked.min.js"></script>
 <script src="/static/chat.js"></script>
 </body>
 </html>

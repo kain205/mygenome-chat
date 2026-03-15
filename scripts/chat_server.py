@@ -150,7 +150,6 @@ def build_database_sse():
             _build_in_progress = True
             build_database.run_build(
                 genome_csv=genome_csv,
-                skip_pubmed=False,
                 log=log_callback,
             )
         except Exception as e:

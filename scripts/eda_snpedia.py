@@ -1,255 +1,625 @@
 import pandas as pd
 import sqlite3
 import re
-import os
 from pathlib import Path
+from collections import defaultdict
 import matplotlib.pyplot as plt
 
-# Dynamic paths based on script location
 SCRIPT_DIR = Path(__file__).parent.resolve()
-DATA_DIR   = SCRIPT_DIR / ".." / "data" / "raw"
+DATA_DIR   = SCRIPT_DIR / ".." / "data" / "raw" / "snpedia"
 OUTPUT_DIR = SCRIPT_DIR / ".." / "output"
 DB_DIR     = SCRIPT_DIR / ".." / "db"
 OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
 DB_DIR.mkdir(parents=True, exist_ok=True)
 
 
-def parse_template_fields(content, template_name):
-    """Extract key=value fields from a named wiki template block."""
+def parse_templates(content):
+    """
+    Parse ALL {{ }} template blocks from SNPedia wiki markup.
+
+    Returns dict:  template_name -> value
+      - Multi-line key=value block  →  dict  {field: value}
+      - Single-line pipe value      →  list  ['value1', 'value2', ...]
+      - Repeated template name      →  list of dicts  [{...}, {...}]
+
+    Example input:
+        {{Rsnum
+        |Gene=GNPTAB
+        |position=101764932
+        }}{{ClinVar
+        |CLNSIG=5
+        |Disease=Pseudo-Hurler polydystrophy
+        }}
+        {{on chip | Ancestry v2}}
+        {{on chip | Ancestry v2c}}
+
+    Example output:
+        {
+          'Rsnum': {'Gene': 'GNPTAB', 'position': '101764932'},
+          'ClinVar': {'CLNSIG': '5', 'Disease': 'Pseudo-Hurler polydystrophy'},
+          'on chip': ['Ancestry v2', 'Ancestry v2c'],
+        }
+    """
     if not content:
         return {}
-    pattern = r'\{\{' + re.escape(template_name) + r'\s*\n(.*?)\}\}'
-    m = re.search(pattern, content, re.DOTALL | re.IGNORECASE)
-    if not m:
-        return {}
-    fields = {}
-    for line in m.group(1).splitlines():
-        kv = re.match(r'\s*\|(\w+)\s*=\s*(.+)', line)
-        if kv:
-            fields[kv.group(1).strip()] = kv.group(2).strip()
-    return fields
+
+    results = {}
+    pos = 0
+    length = len(content)
+
+    while pos < length:
+        start = content.find('{{', pos)
+        if start == -1:
+            break
+
+        # Find matching }} — track depth for nested {{ }}
+        depth = 1
+        i = start + 2
+        while i < length - 1 and depth > 0:
+            if content[i:i+2] == '{{':
+                depth += 1
+                i += 2
+            elif content[i:i+2] == '}}':
+                depth -= 1
+                i += 2
+            else:
+                i += 1
+
+        if depth != 0:
+            pos = start + 2
+            continue
+
+        block = content[start:i]
+        inner = block[2:-2].strip('\n')
+
+        first_nl    = inner.find('\n')
+        first_pipe  = inner.find('|')
+
+        if first_nl != -1 and (first_pipe == -1 or first_nl < first_pipe):
+            # Multi-line key=value template
+            name = inner[:first_nl].strip()
+            if not name:
+                pos = i
+                continue
+            rest = inner[first_nl + 1:]
+            fields = {}
+            for line in rest.splitlines():
+                m = re.match(r'\s*\|([^=|]+?)\s*=\s*(.*)', line)
+                if m:
+                    key = m.group(1).strip()
+                    val = m.group(2).strip()
+                    if key:
+                        fields[key] = val
+
+            # Accumulate repeated templates as list of dicts
+            if name in results:
+                existing = results[name]
+                if isinstance(existing, list) and existing and isinstance(existing[0], dict):
+                    existing.append(fields)
+                elif isinstance(existing, dict):
+                    results[name] = [existing, fields]
+                # else: it's a list of strings (pipe-style), leave it
+            else:
+                results[name] = fields
+
+        elif first_pipe != -1:
+            # Single-line: {{template | value}}
+            name  = inner[:first_pipe].strip()
+            value = inner[first_pipe + 1:].strip()
+            if not name:
+                pos = i
+                continue
+            if name not in results:
+                results[name] = []
+            if isinstance(results[name], list):
+                results[name].append(value)
+            # if it was previously a dict (multi-line), ignore the single-line instance
+
+        else:
+            # Plain template with no fields: {{something}}
+            name = inner.strip()
+            if name and name not in results:
+                results[name] = {}
+
+        pos = i
+
+    return results
 
 
 def extract_plain_text(content):
-    """Plain text between template blocks = the human-readable article summary."""
+    """
+    Strip wiki markup, preserving inline PMID citations as [PMID:id].
+
+    Pattern breakdown:
+      {{PMID|28151979|OA=1}}  →  [PMID:28151979]   (inline citation, kept)
+      {{Rsnum\n|Gene=...\n}}  →  stripped            (block template, removed)
+      [[Kawasaki disease]]    →  'Kawasaki disease'   (wiki link, de-linked)
+    """
     if not content:
         return ''
-    text = re.sub(r'\{\{.*?\}\}', ' ', content, flags=re.DOTALL)
+    # 1. Preserve inline PMID citations BEFORE the DOTALL strip
+    text = re.sub(r'\{\{PMID\s*\|\s*(\d+)[^}]*\}\}', r'[PMID:\1]', content)
+    # 2. Strip remaining block templates (multi-line and single-line)
+    text = re.sub(r'\{\{.*?\}\}', ' ', text, flags=re.DOTALL)
+    # 3. De-link wiki links: [[label|display]] → display, [[page]] → page
     text = re.sub(r'\[\[(?:[^\]|]*\|)?([^\]]+)\]\]', r'\1', text)
+    # 4. Collapse whitespace
     text = re.sub(r'\s+', ' ', text).strip()
     return text
 
 
+def build_llm_content(plain_text, gwas, pmids, omim):
+    """
+    Build a single rich text field for LLM context by concatenating:
+      1. Plain text article body (with inline [PMID:id] markers)
+      2. GWAS associations summary
+      3. Literature references (PMID titles, top 5)
+      4. OMIM disease links
+
+    Returns None if no meaningful content is available.
+    """
+    parts = []
+
+    if plain_text and len(plain_text) > 30:
+        parts.append(plain_text)
+
+    if gwas:
+        lines = ['GWAS Associations:']
+        for g in gwas:
+            line = f"  - {g['trait']}"
+            if g.get('risk_allele'): line += f", risk allele: {g['risk_allele']}"
+            if g.get('or'):          line += f", OR={g['or']}"
+            if g.get('pval'):        line += f", p={g['pval']}"
+            if g.get('title'):       line += f" ({g['title'][:80]})"
+            lines.append(line)
+        parts.append('\n'.join(lines))
+
+    if pmids:
+        lines = ['Literature:']
+        for p in pmids[:5]:
+            title = p.get('title', '')
+            pmid  = p.get('pmid', '')
+            if title:
+                lines.append(f"  - {title[:120]} [PMID:{pmid}]")
+            elif pmid:
+                lines.append(f"  - [PMID:{pmid}]")
+        parts.append('\n'.join(lines))
+
+    if omim:
+        lines = ['OMIM:']
+        for o in omim[:3]:
+            desc = o.get('desc', '')
+            oid  = o.get('id', '')
+            if desc:
+                lines.append(f"  - {desc} (OMIM:{oid})")
+            else:
+                lines.append(f"  - OMIM:{oid}")
+        parts.append('\n'.join(lines))
+
+    return '\n\n'.join(parts) if parts else None
+
+
+def build_my_snpedia_table(db_path, output_db_path):
+    """
+    Build my_snpedia table from SNPedia2025.db.
+    Extracts unique/useful fields not already covered by ClinVar/ClinPGx:
+      - Rsnum core metadata (gene, chr, position, genotypes, gmaf)
+      - GWAS associations (trait, pval, risk_allele, OR) as JSON
+      - Population genotype frequencies
+      - OMIM disease links as JSON
+      - PMID literature titles as JSON
+      - Plain text article body
+      - SNPedia source URL (from attribution column)
+    Output: output_db_path  (preview — integrate into build_database.py later)
+    """
+    import json
+
+    print("\n" + "=" * 80)
+    print("BUILDING my_snpedia TABLE")
+    print("=" * 80)
+
+    conn = sqlite3.connect(db_path)
+    df = pd.read_sql("SELECT rsid, content, attribution FROM snps", conn)
+    conn.close()
+    total = len(df)
+    print(f"  Source: {db_path}")
+    print(f"  Records: {total:,}\n")
+
+    # ------------------------------------------------------------------
+    # Helpers
+    # ------------------------------------------------------------------
+    def to_list_of_dicts(val):
+        """Normalize single dict or list of dicts (for repeated templates)."""
+        if val is None:
+            return []
+        if isinstance(val, dict):
+            return [val]
+        if isinstance(val, list):
+            return [x for x in val if isinstance(x, dict)]
+        return []
+
+    def extract_snpedia_url(attribution):
+        """Extract 'Original: https://...' from attribution string."""
+        if not attribution:
+            return None
+        m = re.search(r'Original:\s*(https?://\S+)', str(attribution))
+        return m.group(1).rstrip('|').strip() if m else None
+
+    # ------------------------------------------------------------------
+    # Parse all records
+    # ------------------------------------------------------------------
+    rows = []
+    records = df.values.tolist()  # [rsid, content, attribution]
+
+    for i, (rsid_raw, content, attribution) in enumerate(records):
+        if i % 10_000 == 0:
+            print(f"  ... {i:,}/{total:,}", end='\r', flush=True)
+
+        content = content or ''
+
+        # Skip HTML pages (error pages / non-wiki content)
+        if content.lstrip().startswith(('<!DOCTYPE', '<html', '<HTML')):
+            continue
+
+        templates = parse_templates(content)
+
+        # --- Rsnum core ---
+        rsnum = templates.get('Rsnum', {})
+        if not isinstance(rsnum, dict):
+            rsnum = {}
+
+        # --- GWAS associations ---
+        gwas_list = to_list_of_dicts(templates.get('PMID Auto GWAS'))
+        gwas = []
+        for g in gwas_list:
+            trait = (g.get('Trait') or '').strip()
+            if trait:
+                gwas.append({
+                    'trait':       trait,
+                    'pval':        g.get('Pval', ''),
+                    'risk_allele': g.get('RiskAllele', ''),
+                    'or':          g.get('OR', ''),
+                    'pmid':        g.get('PMID', ''),
+                    'title':       g.get('Title', ''),
+                })
+
+        # --- Literature (PMID Auto) ---
+        pmid_list = to_list_of_dicts(templates.get('PMID Auto'))
+        pmids = []
+        seen_pmids = set()
+        for p in pmid_list:
+            pid = (p.get('PMID') or '').strip()
+            title = (p.get('Title') or '').strip()
+            if pid and pid not in seen_pmids:
+                seen_pmids.add(pid)
+                pmids.append({'pmid': pid, 'title': title})
+
+        # --- OMIM disease links ---
+        omim_list = to_list_of_dicts(templates.get('omim'))
+        omim = []
+        for o in omim_list:
+            oid = (o.get('id') or '').strip()
+            if oid:
+                omim.append({
+                    'id':      oid,
+                    'desc':    (o.get('desc') or '').strip(),
+                    'variant': (o.get('variant') or '').strip(),
+                })
+
+        # --- Plain text (wiki markup stripped, inline PMIDs preserved) ---
+        plain = extract_plain_text(content).strip()
+        plain = plain if len(plain) > 30 else None
+
+        # --- Combined LLM content field ---
+        llm = build_llm_content(plain, gwas, pmids, omim)
+
+        # --- Normalize rsid ---
+        rsid_norm = (rsid_raw or '').strip().lower()
+
+        # Skip records with no useful content for LLM
+        if llm is None:
+            continue
+
+        rows.append({
+            'rsid':             rsid_norm,
+            'llm_content':      llm,
+            'gwas_json':        json.dumps(gwas,  ensure_ascii=False) if gwas  else None,
+            'omim_json':        json.dumps(omim,  ensure_ascii=False) if omim  else None,
+            'pmid_titles_json': json.dumps(pmids, ensure_ascii=False) if pmids else None,
+            'snpedia_url':      extract_snpedia_url(attribution),
+        })
+
+    print(f"  Done.{' ' * 30}")
+
+    # ------------------------------------------------------------------
+    # Write to preview DB
+    # ------------------------------------------------------------------
+    result_df = pd.DataFrame(rows)
+    n_kept = len(result_df)
+
+    print(f"\n  Field coverage  ({n_kept:,} rows kept / {total:,} source):")
+    print(f"  {'Field':<25} {'Non-null':>8}   {'% of table':>10}")
+    print("  " + "-" * 48)
+    for col in result_df.columns:
+        n   = result_df[col].notna().sum()
+        pct = n / n_kept * 100 if n_kept else 0
+        print(f"  {col:<25} {n:>8,}   {pct:>9.1f}%")
+
+    conn_out = sqlite3.connect(output_db_path)
+    result_df.to_sql('my_snpedia', conn_out, if_exists='replace', index=False)
+    conn_out.execute("CREATE INDEX IF NOT EXISTS idx_snpedia_rsid ON my_snpedia(rsid)")
+    conn_out.commit()
+
+    # Quick sanity check
+    n_rows  = conn_out.execute("SELECT COUNT(*) FROM my_snpedia").fetchone()[0]
+    n_gwas  = conn_out.execute("SELECT COUNT(*) FROM my_snpedia WHERE gwas_json IS NOT NULL").fetchone()[0]
+    n_omim  = conn_out.execute("SELECT COUNT(*) FROM my_snpedia WHERE omim_json IS NOT NULL").fetchone()[0]
+    n_pmid  = conn_out.execute("SELECT COUNT(*) FROM my_snpedia WHERE pmid_titles_json IS NOT NULL").fetchone()[0]
+    conn_out.close()
+
+    print(f"\n  Rows written (all have llm_content): {n_rows:,}  ({n_rows/total*100:.1f}% of source)")
+    print(f"  Has GWAS data:    {n_gwas:,}  ({n_gwas/n_rows*100:.1f}% of table)")
+    print(f"  Has OMIM link:    {n_omim:,}  ({n_omim/n_rows*100:.1f}% of table)")
+    print(f"  Has PMID titles:  {n_pmid:,}  ({n_pmid/n_rows*100:.1f}% of table)")
+
+    # Sample: show llm_content for a GWAS record
+    sample_gwas = result_df[result_df['gwas_json'].notna()].head(1)
+    if not sample_gwas.empty:
+        r = sample_gwas.iloc[0]
+        print(f"\n  Sample llm_content for {r['rsid']}:")
+        print("  " + "-" * 60)
+        print('\n'.join('  ' + ln for ln in str(r['llm_content'])[:800].splitlines()))
+        print(f"\n  url: {r['snpedia_url']}")
+
+    print(f"\n  Saved: {output_db_path}")
+    return result_df
+
+
 def main():
-    print("\n" + "="*80)
-    print("EXPLORATORY DATA ANALYSIS - SNPedia Database (Wiki Markup)")
-    print("="*80)
+    print("\n" + "=" * 80)
+    print("EXPLORATORY DATA ANALYSIS — SNPedia (Full Dynamic Template Parse)")
+    print("=" * 80)
 
     db_path = DATA_DIR / "SNPedia2025.db"
     if not db_path.exists():
-        print(f"❌ File not found: {db_path}")
-        print("   Please ensure SNPedia2025.db is in the data/raw/ directory.")
-        return
+        alt = SCRIPT_DIR / ".." / "data" / "raw" / "SNPedia2025.db"
+        if alt.exists():
+            db_path = alt
+        else:
+            print(f"❌ File not found: {db_path}")
+            return
 
     conn = sqlite3.connect(db_path)
     print(f"📁 Database: {db_path}\n")
 
-    # === Data Overview ===
-    print("="*50)
-    print("📊 DATA OVERVIEW")
-    print("="*50)
-
-    total = pd.read_sql("SELECT COUNT(*) as c FROM snps", conn).iloc[0]['c']
+    df = pd.read_sql("SELECT rsid, content, attribution FROM snps", conn)
+    conn.close()
+    total = len(df)
     print(f"📈 Total records: {total:,}")
 
-    df = pd.read_sql("SELECT rsid, content FROM snps", conn)
+    # =========================================================
+    # SECTION 1: rsID type distribution
+    # =========================================================
+    print("\n" + "=" * 50)
+    print("📊 rsID TYPE DISTRIBUTION")
+    print("=" * 50)
 
     def classify_rsid(rsid):
-        if not rsid: return 'Empty'
+        if not rsid:
+            return 'Empty'
         rsid = rsid.strip().lower()
-        if rsid.startswith('rs'): return 'rsID'
-        elif rsid.startswith('i'): return 'i-ID (23andMe)'
+        if rsid.startswith('rs'):
+            return 'rsID'
+        if rsid.startswith('i'):
+            return 'i-ID (23andMe)'
         return 'Other'
 
     df['rsid_type'] = df['rsid'].apply(classify_rsid)
-    print("\n> rsID Type Distribution:")
     print(df['rsid_type'].value_counts(dropna=False).to_string())
 
-    # === Template Type Coverage ===
-    print("\n" + "="*50)
-    print("📊 TEMPLATE TYPE COVERAGE")
-    print("="*50)
+    # =========================================================
+    # SECTION 2: Full dynamic parse — ALL records
+    # =========================================================
+    print("\n" + "=" * 50)
+    print("📊 PARSING ALL TEMPLATES  (dynamic discovery)")
+    print("=" * 50)
+    print("  Processing all records...\n")
 
-    templates = {
-        '{{Rsnum':              r'\{\{Rsnum',
-        '{{population divers': r'\{\{\s*population\s+diversity',
-        '{{ClinVar':           r'\{\{ClinVar',
-        '{{PMID':              r'\{\{PMID',
-        '{{on chip':           r'\{\{on chip',
-        '{{Genotype':          r'\{\{Genotype',
-    }
+    # template_name  ->  count of records that have it
+    template_record_counts = defaultdict(int)
+    # template_name  ->  {field_name: count}   (for key=value templates)
+    template_field_counts  = defaultdict(lambda: defaultdict(int))
+    # template_name  ->  {value: count}         (for pipe-value templates)
+    template_value_counts  = defaultdict(lambda: defaultdict(int))
 
-    template_counts = {}
-    for name, pattern in templates.items():
-        count = df['content'].str.contains(pattern, case=False, na=False, regex=True).sum()
-        template_counts[name] = int(count)
-        pct = count / total * 100
-        print(f"  {name:25s}: {count:7,}  ({pct:.1f}%)")
+    contents = df['content'].tolist()
+    for i, content in enumerate(contents):
+        if i % 10_000 == 0:
+            print(f"  ... {i:,}/{total:,}", end='\r', flush=True)
 
-    # === Rsnum Field Coverage (full dataset) ===
-    print("\n" + "="*50)
-    print("📊 {{Rsnum}} TEMPLATE — FIELD COVERAGE (full dataset)")
-    print("="*50)
+        templates = parse_templates(content)
+        for tname, tdata in templates.items():
+            template_record_counts[tname] += 1
 
-    rsnum_records = df[df['content'].str.contains(
-        r'\{\{Rsnum', case=False, na=False, regex=True)].copy()
-    n_rsnum = len(rsnum_records)
-    print(f"✓ Records with {{{{Rsnum}}}}: {n_rsnum:,}")
+            if isinstance(tdata, dict):
+                for field in tdata:
+                    template_field_counts[tname][field] += 1
 
-    key_fields = ['Gene', 'Chromosome', 'position', 'geno1', 'geno2', 'geno3',
-                  'GMAF', 'Orientation', 'Assembly']
-    field_counts = {f: 0 for f in key_fields}
-    for content in rsnum_records['content']:
-        fields = parse_template_fields(content, 'Rsnum')
-        for f in key_fields:
-            if fields.get(f):
-                field_counts[f] += 1
+            elif isinstance(tdata, list):
+                for item in tdata:
+                    if isinstance(item, str):
+                        template_value_counts[tname][item] += 1
+                    elif isinstance(item, dict):
+                        # repeated multi-line template (e.g. multiple PMID blocks)
+                        for field in item:
+                            template_field_counts[tname][field] += 1
 
-    print()
-    for field, count in field_counts.items():
-        pct = count / n_rsnum * 100 if n_rsnum else 0
-        print(f"  |{field:<15}: {count:7,}  ({pct:.1f}%)")
+    print(f"  Done.{' ' * 30}")
 
-    # === Gene Distribution ===
-    print("\n" + "="*50)
-    print("📊 TOP GENES IN {{Rsnum}}")
-    print("="*50)
+    # =========================================================
+    # SECTION 3: Template discovery summary
+    # =========================================================
+    print("\n" + "=" * 60)
+    print("📊 ALL TEMPLATES DISCOVERED  (sorted by frequency)")
+    print("=" * 60)
+    print(f"  {'Template':<35} {'Records':>8}  {'%':>6}  {'Type'}")
+    print("  " + "-" * 58)
+    for tname, count in sorted(template_record_counts.items(), key=lambda x: -x[1]):
+        pct  = count / total * 100
+        kind = 'key=value' if tname in template_field_counts else 'pipe-value'
+        print(f"  {tname:<35} {count:>8,}  {pct:>5.1f}%  {kind}")
 
-    genes = []
-    for content in rsnum_records['content'].head(20000):
-        fields = parse_template_fields(content, 'Rsnum')
-        gene = fields.get('Gene') or fields.get('Gene_s')
-        if gene:
-            genes.append(gene)
+    # =========================================================
+    # SECTION 4: Field coverage for each key=value template
+    # =========================================================
+    print("\n" + "=" * 60)
+    print("📊 FIELD COVERAGE PER TEMPLATE  (key=value templates)")
+    print("=" * 60)
 
-    gene_series = pd.Series(genes) if genes else pd.Series([], dtype=str)
-    if not gene_series.empty:
-        gene_top20 = gene_series.value_counts().head(20)
-        print(f"✓ Parsed {len(genes):,} Gene values (first 20,000 Rsnum records)")
-        print("\n> Top 20 Genes:")
-        print(gene_top20.to_string())
+    for tname, fields in sorted(template_field_counts.items(),
+                                 key=lambda x: -template_record_counts[x[0]]):
+        n_t = template_record_counts[tname]
+        print(f"\n  [{tname}]  —  {n_t:,} records  ({n_t/total*100:.1f}% of DB)")
+        print(f"  {'Field':<28} {'Count':>8}  {'%':>6}")
+        print("  " + "-" * 46)
+        for field, count in sorted(fields.items(), key=lambda x: -x[1]):
+            pct = count / n_t * 100 if n_t else 0
+            print(f"  |{field:<27} {count:>8,}  {pct:>5.1f}%")
 
-    # === Plain Text Content ===
-    print("\n" + "="*50)
-    print("📊 PLAIN TEXT CONTENT (Article Body Between Templates)")
-    print("="*50)
-    print("  (Text between }} and {{ blocks = human-readable summary)")
-    print()
+    # =========================================================
+    # SECTION 5: Top values for pipe-value templates
+    # =========================================================
+    print("\n" + "=" * 60)
+    print("📊 PIPE-VALUE TEMPLATES  (top values per template)")
+    print("=" * 60)
 
-    sample_df = df.sample(min(5000, len(df)), random_state=42).copy()
+    for tname, values in sorted(template_value_counts.items(),
+                                  key=lambda x: -template_record_counts[x[0]]):
+        n_t = template_record_counts[tname]
+        print(f"\n  [{tname}]  —  {n_t:,} records")
+        top = sorted(values.items(), key=lambda x: -x[1])[:20]
+        for val, count in top:
+            print(f"    {val:<40} {count:>7,}")
+
+    # =========================================================
+    # SECTION 6: Plain text coverage (sample)
+    # =========================================================
+    print("\n" + "=" * 50)
+    print("📊 PLAIN TEXT CONTENT  (sampled 5,000 records)")
+    print("=" * 50)
+
+    sample_df = df.sample(min(5_000, total), random_state=42).copy()
     sample_df['plain_text'] = sample_df['content'].apply(extract_plain_text)
     sample_df['text_len']   = sample_df['plain_text'].str.len()
 
     has_text     = sample_df[sample_df['text_len'] > 30]
     pct_has_text = len(has_text) / len(sample_df) * 100
-    print(f"✓ Records with meaningful plain text: {pct_has_text:.1f}% (sampled {len(sample_df):,})")
-    print(f"  Mean text length (when present): {has_text['text_len'].mean():.0f} chars")
-    print(f"  Max text length:                 {sample_df['text_len'].max():,} chars")
+    print(f"  Records with meaningful plain text:  {pct_has_text:.1f}%")
+    print(f"  Mean text length (when present):     {has_text['text_len'].mean():.0f} chars")
+    print(f"  Max text length:                     {sample_df['text_len'].max():,} chars")
 
-    # === Sample Fully Parsed Record ===
-    print("\n" + "="*50)
+    # =========================================================
+    # SECTION 7: Sample fully parsed record
+    # =========================================================
+    print("\n" + "=" * 50)
     print("📊 SAMPLE FULLY PARSED RECORD")
-    print("="*50)
+    print("=" * 50)
 
-    candidates = rsnum_records[rsnum_records['content'].str.len() > 500]
-    sample = candidates.sample(1, random_state=1).iloc[0]
-    fields = parse_template_fields(sample['content'], 'Rsnum')
-    plain  = extract_plain_text(sample['content'])
+    # Pick a record with multiple templates
+    candidates = df[df['content'].str.len() > 800]
+    if len(candidates) == 0:
+        candidates = df
+    sample_row = candidates.sample(1, random_state=7).iloc[0]
+    parsed = parse_templates(sample_row['content'])
 
-    print(f"\n  rsid:        {sample['rsid']}")
-    print(f"  Gene:        {fields.get('Gene', 'n/a')}")
-    print(f"  Chromosome:  {fields.get('Chromosome', 'n/a')}")
-    print(f"  Position:    {fields.get('position', 'n/a')}")
-    print(f"  Genotypes:   {fields.get('geno1','?')}  {fields.get('geno2','?')}  {fields.get('geno3','?')}")
-    print(f"  GMAF:        {fields.get('GMAF', 'n/a')}")
-    print(f"\n  Article text (first 400 chars):")
-    print(f"  {plain[:400]}")
+    print(f"\n  rsid: {sample_row['rsid']}")
+    for tname, tdata in parsed.items():
+        if isinstance(tdata, dict):
+            print(f"\n  [{tname}]")
+            for k, v in list(tdata.items())[:8]:
+                print(f"    |{k} = {v}")
+            if len(tdata) > 8:
+                print(f"    ... (+{len(tdata)-8} more fields)")
+        elif isinstance(tdata, list) and tdata:
+            preview = tdata[:5]
+            print(f"\n  [{tname}]: {preview}" + (" ..." if len(tdata) > 5 else ""))
 
-    # === CSV Export ===
-    print("\n" + "="*50)
+    # =========================================================
+    # SECTION 8: CSV export
+    # =========================================================
+    print("\n" + "=" * 50)
     print("📄 CSV SUMMARY EXPORT")
-    print("="*50)
+    print("=" * 50)
 
     csv_rows = []
-    for field, count in field_counts.items():
-        pct = count / n_rsnum * 100 if n_rsnum else 0
-        csv_rows.append({'source': '{{Rsnum}} fields', 'name': field,
-                         'count': count, 'n_total': n_rsnum, 'pct': round(pct, 2)})
-    for name, count in template_counts.items():
+    # Template presence rows
+    for tname, count in sorted(template_record_counts.items(), key=lambda x: -x[1]):
         pct = count / total * 100
-        csv_rows.append({'source': 'template coverage', 'name': name,
-                         'count': count, 'n_total': total, 'pct': round(pct, 2)})
-    csv_rows.append({'source': 'plain_text', 'name': 'has_content (>30 chars)',
-                     'count': len(has_text), 'n_total': len(sample_df),
-                     'pct': round(pct_has_text, 2)})
+        csv_rows.append({
+            'source': 'template_presence', 'template': tname,
+            'field': '_has_template', 'count': count,
+            'n_total': total, 'pct': round(pct, 2)
+        })
+
+    # Field coverage rows (key=value templates)
+    for tname, fields in template_field_counts.items():
+        n_t = template_record_counts[tname]
+        for field, count in sorted(fields.items(), key=lambda x: -x[1]):
+            pct = count / n_t * 100 if n_t else 0
+            csv_rows.append({
+                'source': f'field:{tname}', 'template': tname,
+                'field': field, 'count': count,
+                'n_total': n_t, 'pct': round(pct, 2)
+            })
+
+    # Top values for pipe-value templates
+    for tname, values in template_value_counts.items():
+        n_t = template_record_counts[tname]
+        for val, count in sorted(values.items(), key=lambda x: -x[1])[:50]:
+            pct = count / n_t * 100 if n_t else 0
+            csv_rows.append({
+                'source': f'values:{tname}', 'template': tname,
+                'field': val, 'count': count,
+                'n_total': n_t, 'pct': round(pct, 2)
+            })
 
     csv_path = OUTPUT_DIR / 'snpedia_fields.csv'
     pd.DataFrame(csv_rows).to_csv(csv_path, index=False)
     print(f"✅ Saved: {csv_path}")
 
-    # === Chart ===
+    # =========================================================
+    # Chart: top-12 templates
+    # =========================================================
     try:
-        labels = list(template_counts.keys())
-        values = list(template_counts.values())
+        top12 = sorted(template_record_counts.items(), key=lambda x: -x[1])[:12]
+        labels = [t[0] for t in top12]
+        values = [t[1] for t in top12]
 
-        plt.figure(figsize=(12, 6))
-        bars = plt.bar(labels, values, color='#4ca1af', edgecolor='black', alpha=0.8)
-        plt.title('SNPedia — Template Type Coverage', fontsize=14, fontweight='bold')
-        plt.xlabel('Template', fontsize=12, fontweight='bold')
-        plt.ylabel('Number of Records', fontsize=12, fontweight='bold')
-        plt.grid(axis='y', linestyle='--', alpha=0.7)
-        plt.xticks(rotation=15, ha='right')
+        plt.figure(figsize=(14, 6))
+        bars = plt.bar(labels, values, color='#4ca1af', edgecolor='black', alpha=0.85)
+        plt.title('SNPedia — All Templates (dynamic discovery)', fontsize=14, fontweight='bold')
+        plt.xlabel('Template', fontsize=12)
+        plt.ylabel('Records', fontsize=12)
+        plt.grid(axis='y', linestyle='--', alpha=0.6)
+        plt.xticks(rotation=20, ha='right')
         for bar, v in zip(bars, values):
-            plt.text(bar.get_x() + bar.get_width()/2, v + total * 0.002,
-                     f'{v:,}', ha='center', fontsize=9)
+            plt.text(bar.get_x() + bar.get_width() / 2, v + total * 0.002,
+                     f'{v:,}', ha='center', fontsize=8)
         plt.tight_layout()
         chart_path = OUTPUT_DIR / 'snpedia_template_coverage.png'
         plt.savefig(chart_path, dpi=150, bbox_inches='tight')
-        print(f"✅ Chart saved: {chart_path}")
+        print(f"✅ Chart: {chart_path}")
     except Exception as e:
-        print(f"Could not generate chart: {e}")
+        print(f"  Chart skipped: {e}")
 
-    # === Schema Recommendation ===
-    print("\n" + "="*80)
-    print("📐 SCHEMA RECOMMENDATION  →  TABLE: my_snpedia")
-    print("="*80)
-    schema = [
-        ("rsid",             "TEXT PRIMARY KEY", ""),
-        ("magnitude",        "REAL",             "from |magnitude= (sparse, ~80 rows only)"),
-        ("repute",           "TEXT",             "from |repute= (Good/Bad)"),
-        ("summary",          "TEXT",             "from |summary= template field"),
-        ("gene",             "TEXT",             "from extract_gene() helper"),
-        ("pmids",            "TEXT",             ""),
-        ("content",          "TEXT",             "full wiki markup (truncated ~1500 chars)"),
-        ("gene_rsnum",       "TEXT",             "← NEW: {{Rsnum|Gene=}}"),
-        ("chromosome_rsnum", "TEXT",             "← NEW: {{Rsnum|Chromosome=}}"),
-        ("position_rsnum",   "INTEGER",          "← NEW: {{Rsnum|position=}}"),
-        ("gmaf",             "TEXT",             "← NEW: {{Rsnum|GMAF=}} global minor allele freq"),
-        ("plain_summary",    "TEXT",             "← NEW: plain text between templates (richest field)"),
-        ("geno1",            "TEXT",             "← NEW: {{Rsnum|geno1=}} e.g. (C;C)"),
-        ("geno2",            "TEXT",             "← NEW: {{Rsnum|geno2=}}"),
-        ("geno3",            "TEXT",             "← NEW: {{Rsnum|geno3=}}"),
-    ]
-    for col, dtype, note in schema:
-        print(f"  {col:<20} {dtype:<20} {note}")
-    print()
-    print("  NOTE: plain_summary is the most valuable field for the DNA Chat LLM context.")
-    print("        It contains the full human-readable article body stripped of all wiki markup.")
-    print("        gene_rsnum + geno1/2/3 provide structured metadata for filtering.")
+    print(f"\n🎉 Done! {total:,} records parsed, {len(template_record_counts)} unique templates found.")
+    print(f"   CSV: {csv_path}\n")
 
-    conn.close()
-    print(f"\n🎉 Done! SNPedia has {total:,} records.")
-    print(f"   CSV summary: {csv_path}")
+    # =========================================================
+    # Build my_snpedia preview table
+    # =========================================================
+    preprocessed_db = DB_DIR / "preprocessed_snpedia.db"
+    build_my_snpedia_table(db_path, preprocessed_db)
 
 
 if __name__ == "__main__":
