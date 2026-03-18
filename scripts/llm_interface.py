@@ -6,9 +6,9 @@ Features:
   - Streaming: streams answer tokens back to caller
   - Multi-turn: maintains conversation history per session
 
-Model: Qwen3-32B Q3_K_M (via Ollama)
+Model: Qwen3.5 (via Ollama)
 Requirements: Ollama running at http://localhost:11434
-  Pull model: ollama pull qwen3:32b-q3_k_m
+  Pull model: ollama pull qwen3.5
   Or import GGUF: see README for Modelfile instructions
 """
 
@@ -31,7 +31,7 @@ DB_PATH = ROOT / "db" / "dna_analysis.db"
 
 # ─── Ollama config ────────────────────────────────────────────────────────────
 OLLAMA_BASE_URL = os.environ.get("OLLAMA_BASE_URL", "http://localhost:11434/v1")
-MODEL           = os.environ.get("OLLAMA_MODEL", "hf.co/unsloth/Mistral-Small-3.2-24B-Instruct-2506-GGUF:IQ4_XS")
+MODEL           = os.environ.get("OLLAMA_MODEL", "qwen3.5")
 
 # ─── Prompt 1: SQL generation ────────────────────────────────────────────
 # Used for tool-calling turns. Focused entirely on writing correct SQL.
@@ -492,7 +492,7 @@ def new_session() -> str:
 
 # ─── Core: stream answer with tool use ───────────────────────────────────────
 
-def stream_answer(question: str, session_id: str) -> Generator[dict, None, None]:
+def stream_answer(question: str, session_id: str, debug: bool = False) -> Generator[dict, None, None]:
     """
     Yields dicts:
       {"type": "step",    "step": "...", "label": "..."}  — progress phase
@@ -500,6 +500,10 @@ def stream_answer(question: str, session_id: str) -> Generator[dict, None, None]
       {"type": "sql",     "query": "...", "result": [...]} — SQL executed
       {"type": "sources", "sources": [...]}                — citation list at end
       {"type": "error",   "message": "..."}                — on failure
+
+    Debug-only (when debug=True):
+      {"type": "debug_llm_call", "phase": "sql"|"answer",
+       "system": str, "messages": list, "turn": int}      — full LLM context
     """
     client = OpenAI(base_url=OLLAMA_BASE_URL, api_key="ollama")
     conv = get_or_create_session(session_id)
@@ -512,6 +516,15 @@ def stream_answer(question: str, session_id: str) -> Generator[dict, None, None]
     yield {"type": "step", "step": "thinking", "label": "Thinking…"}
 
     for _turn in range(MAX_TOOL_TURNS):
+        if debug:
+            yield {
+                "type": "debug_llm_call",
+                "phase": "sql",
+                "turn": _turn,
+                "system": SQL_SYSTEM_TEXT,
+                "messages": list(conv.messages),  # snapshot
+            }
+
         try:
             response = client.chat.completions.create(
                 model=MODEL,
@@ -585,6 +598,15 @@ def stream_answer(question: str, session_id: str) -> Generator[dict, None, None]
         # No tool calls — stream the final text response
         # Step: Writing
         yield {"type": "step", "step": "writing", "label": "Writing response…"}
+
+        if debug:
+            yield {
+                "type": "debug_llm_call",
+                "phase": "answer",
+                "turn": _turn,
+                "system": ANSWER_SYSTEM_TEXT,
+                "messages": list(conv.messages),  # snapshot
+            }
 
         # Re-call with streaming enabled for the final response
         try:
